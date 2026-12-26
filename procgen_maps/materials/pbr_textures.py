@@ -16,6 +16,7 @@ at the *bottom* of the image (Blender's pixel order, v up). `albedo` is
 scene-linear. Normals are tangent space, +Y up (OpenGL - what Blender,
 Unity and glTF use).
 """
+import struct
 import zlib
 from dataclasses import dataclass
 from typing import Callable, Dict, Tuple
@@ -396,3 +397,20 @@ def srgb_to_linear(values):
     """sRGB-encoded 0..1 to scene-linear 0..1."""
     x = np.clip(np.asarray(values, dtype=np.float32), 0.0, 1.0)
     return np.where(x <= 0.04045, x / 12.92, np.power((x + 0.055) / 1.055, 2.4)).astype(np.float32)
+
+
+def png_bytes(pixels) -> bytes:
+    """(rows, columns, 3 or more) floats 0..1, first row at the bottom, as an 8 bit RGB PNG file.
+    Several times faster than Blender's own packing, and as numpy and zlib release the GIL it runs on all cores."""
+    height, width = pixels.shape[:2]
+    rgb = (np.clip(pixels[::-1, :, :3], 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8).reshape(height, -1)
+    rows = np.empty((height, 1 + width * 3), dtype=np.uint8)
+    rows[:, 0] = 2                              # filter "up": every row as the difference to the one above
+    rows[0, 1:] = rgb[0]
+    rows[1:, 1:] = rgb[1:] - rgb[:-1]
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows, 1)) + chunk(b"IEND", b""))

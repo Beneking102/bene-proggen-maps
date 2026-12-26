@@ -3,6 +3,52 @@
 All notable changes to Procgen Maps. The visual history with renders per
 version is in `PROGRESSION.md`; the plans in `ROADMAP.md`.
 
+## v0.18.0 - Natural cities (2026-12-26)
+
+**Streets bend.** The checkerboard is gone. Five street layouts (Grid,
+Uneven Grid, Organic, Radial, Own Streets) with a **Curvature** slider; blocks are
+polygons of very different sizes, and crossings fit streets that meet at an
+angle. New presets **Altstadt** (rings around a market square) and
+**Vorstadt** (suburb).
+
+**Draw your own city.** *Edit Streets* turns the street network into Blender
+curves. Move, delete or draw streets, a main street or a river, then
+generate again: loose ends snap together, crossings are found.
+
+**Buildings on lots.** Every block is split into plots that reach a street,
+and every house turns to its own street. Ten building shapes instead of
+boxes: L, U, T, courtyard, forecourt, cut and rounded corners, octagon,
+stepped towers. Church and town hall as new special buildings, and several
+wall colors per facade type.
+
+**Life.** Cars drive through the city without touching each other, with
+lights at night. Chimney smoke, birds, wind, rain and snowfall.
+**Seasons**: autumn leaves, bare trees and snow cover in winter. New clouds
+that follow the light.
+
+**Camera flights.** Orbit, flyover or following a car, as an animated
+camera or as a finished MP4.
+
+**Exports.** The game glTF has one looping clip per moving car and marks the
+places for smoke. FBX carries the car animations too.
+
+**Faster.** First Generate All: Metropole 6.2 s (was 9.4 s), Kleinstadt
+3.2 s (was 7.3 s). Numbers in `OPTIMIZATION.md`.
+
+**Fixed.** Trees beside a raised yard were buried up to a meter. Very short side
+streets had no stop sign. The horizon had a dark line. Unused materials of
+the previous city stayed in the file.
+
+**Tests.** 490 unit tests (was 375), among them that moving cars never
+touch; a new smoke test part `living`.
+
+**Changed.** The same seed gives a different city than in v0.17.
+
+**Known limits.** The road markings are the same everywhere (yellow center
+line, right-hand traffic). Cars do not stop at stop signs or lights; their
+paths are checked against each other for the first four minutes. Rain,
+smoke and birds exist in Blender only.
+
 ## v0.17.0 - Design and speed (2026-12-26)
 
 **Buildings** are modelled instead of boxes with painted windows: recessed

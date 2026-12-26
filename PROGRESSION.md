@@ -6,7 +6,31 @@ messages. Presets/seeds are noted so any image can be reproduced exactly.
 
 ---
 
-## v0.17.0 — Design and speed (current)
+## v0.18.0 — Natural cities (current)
+
+Bent streets, lots, ten building shapes, moving traffic, seasons, weather
+and camera flights. Details in `CHANGELOG.md`.
+
+All stills: seed 7, EEVEE.
+
+**v0.17 (left) and v0.18 (right), Kleinstadt, seed 7:**
+![Before and after](docs/progression/v0.18.0-before-after.jpg)
+
+**Six maps, one add-on:**
+![Six looks](docs/progression/v0.18.0-looks.jpg)
+
+**Altstadt - houses around the market square:**
+![Old town](docs/progression/v0.18.0-old-town.jpg)
+
+**The same town on a winter night:**
+![Winter night](docs/progression/v0.18.0-winter-night.jpg)
+
+**Following a car through the rain:**
+![Rain](docs/progression/v0.18.0-rain.jpg)
+
+---
+
+## v0.17.0 — Design and speed
 
 Modelled facades, painted streets with seamless crossings, gardens and
 street furniture - and faster than v0.16. Details in `CHANGELOG.md`.

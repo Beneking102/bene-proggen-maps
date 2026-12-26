@@ -431,3 +431,32 @@ read back with `obj.get("key")`):
   building pads and road beds, sidewalks, plazas). `generate_city` seats all
   props on it and `validation.py` checks against it. Planning still uses the
   smooth height field.
+
+## v0.18: natural cities
+
+- **Layout.** `layout.py` plans cells on a plane, bends them with a smooth
+  warp and turns their sides into street polylines (`layout_mode`: grid, raster,
+  organic, radial, or curves drawn by hand through `network_from_curves`).
+  `streets.StreetGraph` holds them; `trace_faces` finds the areas between
+  streets, `polygon.inset` leaves the block inside the sidewalks.
+- **`utils/polygon.py`** has the 2D geometry everything uses: polygons,
+  turned boxes (`Box`), a spatial index (`BoxIndex`), offset paths.
+- **Streets in their own coordinates.** `streets.Ribbon` maps meters along
+  and across a bent street to the map. Asphalt, paint, lamps, parked cars and
+  signs are all placed with it. `node_fan_radii` gives every crossing the
+  reach that its angles need.
+- **Lots and shapes.** `lots.py` cuts blocks into plots with a street front;
+  `massing.py` turns the building envelope on a lot into prisms (`Mass`);
+  `facade.py` models them. A `BuildingPlan` is in the building's own
+  coordinates, the object carries position and rotation.
+- **Traffic.** `traffic.py` joins neighbouring blocks into groups and drives
+  one loop around each, so no two loops cross. `_keep_apart` swaps vehicles
+  that would touch in a tight bend. Cars are ordinary keyframed objects.
+- **Effects** (`rendering/effects.py`) are Geometry Nodes objects that depend
+  on the scene time only, so any frame can be rendered on its own.
+- **Seasons.** `materials/snow.py` adds a snow layer to existing materials;
+  `assets/scatter.py` swaps the tree meshes. Nothing is generated again.
+- **Flights** (`rendering/flight.py`): pure functions return keys, the thin
+  Blender half writes them to a camera.
+- `test_natural_city.py` covers all of this without Blender; the smoke test
+  part `living` checks it in the scene.

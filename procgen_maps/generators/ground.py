@@ -9,6 +9,7 @@ be placed - and checked (validation.py) - against this surface.
 import numpy as np
 
 SEAT_TOLERANCE = 0.10      # meters a planned prop may hover before it is moved
+_SINK = 0.2                # meters it may stand below the surface: a tree's roots under the pavement
 _STRICT = ("greenery", "street")
 _HEDGE_REACH = 0.85        # meters from a hedge's middle to where its ends are probed
 
@@ -30,10 +31,10 @@ def seated_height(category, planned, surface):
     """The height a prop should stand at. Greenery and street furniture
     always touch the ground; everything else (trees with their roots a
     little under the pavement, cars) keeps its planned height unless it
-    visibly hovers."""
+    visibly hovers or a building's raised yard would bury it."""
     if category in _STRICT or planned > surface + SEAT_TOLERANCE:
         return surface
-    return planned
+    return max(planned, surface - _SINK)
 
 
 class VisibleGround:

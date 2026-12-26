@@ -1,39 +1,50 @@
-"""Supermarket parking lots: a car-grid asphalt pad with painted stall
-lines, built in the gap that special_buildings.py's reduced supermarket
-footprint_shrink leaves in front of the store.
+"""Supermarket parking lots: asphalt with painted stall lines between the
+store and the street (special_buildings.py plans where).
 
-Split per the project's PP/BPY convention: `plan_parking_lots_for_supermarkets`/
-`plan_parking_stalls`/`plan_parking_lines` are pure Python (plain dataclasses
-and dicts in/out); `build_parking_lot` is the thin bpy build step that turns
-a ParkingLotSpec into an asphalt mesh, painted line-marking meshes, and
-parked-car Instance-Collection Empties (via assets.factory.spawn, the same
-mechanism generators/city/props.py uses for every other prop).
+Split per the project's PP/BPY convention: `plan_parking_stalls` and
+`plan_parking_lines` are pure Python (plain dataclasses in/out);
+`build_parking_lot` is the thin bpy build step that turns a ParkingLotSpec
+into an asphalt mesh, painted line-marking meshes, and parked-car
+Instance-Collection Empties (via assets.factory.spawn, the same mechanism
+generators/city/props.py uses for every other prop). Everything is laid
+out in the lot's own directions: x along the street, y away from it.
 """
 import math
-from dataclasses import dataclass
+import random
+from dataclasses import dataclass, replace
 from typing import List, Tuple
 
-from .buildings import BuildingPlan
-from .layout import Block
+from ...utils.polygon import Box
 
 PARKING_PREFIX = "ProcgenMaps_Parking"
 
-_MIN_FREED_DEPTH = 3.0    # meters; smaller gaps aren't worth turning into a lot
 _STALL_WIDTH = 2.6
 _STALL_DEPTH = 5.0
 _ROW_AISLE = 2.5
 _ASPHALT_CELL_SIZE = 8.0  # meters; matches streets.py's terrain-follow subdivision approach
 _LINE_WIDTH = 0.12
+_FREE_STALLS = 0.3
 
 
 @dataclass(frozen=True)
 class ParkingLotSpec:
-    """A parking lot next to a supermarket: centre, half size, stall layout."""
+    """A parking lot in front of a supermarket: centre, half size, direction."""
     block_id: int
     cx: float
     cy: float
     half_width: float
     half_depth: float
+    angle: float = 0.0
+
+    @property
+    def box(self) -> Box:
+        """The lot as a turned rectangle."""
+        return Box(self.cx, self.cy, self.half_width, self.half_depth, self.angle)
+
+    def moved(self, aside: float, back: float) -> "ParkingLotSpec":
+        """The same lot a few meters to the side or further back from the street."""
+        x, y = Box(self.cx, self.cy, 0.0, 0.0, self.angle).world(aside, back)
+        return replace(self, cx=x, cy=y)
 
 
 @dataclass(frozen=True)
@@ -42,57 +53,6 @@ class ParkingStall:
     x: float
     y: float
     rotation_z: float
-
-
-def plan_parking_lots_for_supermarkets(blocks: List[Block], plans: List[BuildingPlan],
-                                       roads=None) -> List[ParkingLotSpec]:
-    """Every supermarket's footprint is a shrunk, block-centered rectangle
-    (special_buildings.py's footprint_shrink=0.55) - so shrinking alone
-    already frees an equal margin on all 4 sides of the block, including
-    the entrance (-Y) side. This turns just that front margin - between the
-    block's own front edge and the building's own front wall - into a
-    parking lot, skipping any supermarket whose freed strip is too shallow
-    to fit even one row of cars.
-
-    With `roads` ((ax, ay, bx, by, width) tuples, see setback.roads_from_graph)
-    the lot's front edge is pulled back so a sidewalk's width stays between
-    it and the street: grid-layout blocks overlap their arterials by up to
-    ~1.7 m (setback.py), so a lot reaching the block's own front edge ran
-    into the asphalt."""
-    from . import setback
-
-    block_by_id = {block.id: block for block in blocks}
-    specs = []
-    for plan in plans:
-        if plan.facade.key != "supermarket":
-            continue
-        block = block_by_id.get(plan.block_id)
-        if block is None:
-            continue
-
-        min_x = min(p[0] for p in plan.footprint)
-        max_x = max(p[0] for p in plan.footprint)
-        building_min_y = min(p[1] for p in plan.footprint)
-
-        block_cx, block_cy = block.center
-        block_hw, block_hh = block.half_size
-        front_edge = block_cy - block_hh
-
-        lot_half_width = (max_x - min_x) / 2.0 * 0.9
-        if roads:
-            rect = (block_cx - lot_half_width, front_edge, block_cx + lot_half_width, building_min_y)
-            clearance = setback.road_clearance(rect, setback.roads_near(block.center, block.half_size, roads))
-            if clearance < setback.SIDEWALK_WIDTH:
-                front_edge += setback.SIDEWALK_WIDTH - clearance
-
-        freed_depth = building_min_y - front_edge
-        if freed_depth < _MIN_FREED_DEPTH:
-            continue
-
-        lot_half_depth = freed_depth / 2.0
-        lot_cy = front_edge + lot_half_depth
-        specs.append(ParkingLotSpec(plan.block_id, block_cx, lot_cy, lot_half_width, lot_half_depth))
-    return specs
 
 
 def _layout_geometry(spec: ParkingLotSpec) -> Tuple[float, int, List[float]]:
@@ -119,12 +79,11 @@ def plan_parking_stalls(spec: ParkingLotSpec) -> List[ParkingStall]:
     stalls = []
     for row_y in row_offsets:
         for i in range(n_stalls):
-            x = spec.cx - lot_width / 2.0 + stall_width * (i + 0.5)
-            y = spec.cy + row_y
+            x, y = spec.box.world(-lot_width / 2.0 + stall_width * (i + 0.5), row_y)
             # assets/library.py's "car" builder puts the car's long axis
             # along local X - rotating 90 degrees points it along Y, i.e.
             # perpendicular to the row, matching a real parking stall.
-            stalls.append(ParkingStall(x, y, rotation_z=math.pi / 2.0))
+            stalls.append(ParkingStall(x, y, rotation_z=spec.angle + math.pi / 2.0))
     return stalls
 
 
@@ -137,11 +96,9 @@ def plan_parking_lines(spec: ParkingLotSpec) -> List[Tuple[float, float, float, 
 
     lines = []
     for row_y in row_offsets:
-        y0 = spec.cy + row_y - _STALL_DEPTH / 2.0
-        y1 = spec.cy + row_y + _STALL_DEPTH / 2.0
         for i in range(n_stalls + 1):
-            x = spec.cx - lot_width / 2.0 + stall_width * i
-            lines.append((x, y0, x, y1))
+            x = -lot_width / 2.0 + stall_width * i
+            lines.append((*spec.box.world(x, row_y - _STALL_DEPTH / 2.0), *spec.box.world(x, row_y + _STALL_DEPTH / 2.0)))
     return lines
 
 
@@ -149,7 +106,7 @@ def build_parking_lot(spec: ParkingLotSpec, terrain_params=None, collection=None
     """Build one asphalt pad + one line-marking object + one parked-car
     Empty per stall for `spec`. Returns the list of created objects."""
     from .. import terrain as terrain_gen
-    from ...assets import factory
+    from ...assets import factory, library
 
     def height_at(x, y):
         if terrain_params is None:
@@ -170,9 +127,12 @@ def build_parking_lot(spec: ParkingLotSpec, terrain_params=None, collection=None
             collection.objects.link(lines_obj)
         created.append(lines_obj)
 
+    rng = random.Random(f"procgen_maps:parking:{spec.block_id}")
     for stall in plan_parking_stalls(spec):
+        if rng.random() < _FREE_STALLS:
+            continue
         z = height_at(stall.x, stall.y)
-        empty = factory.spawn("parked_car", (stall.x, stall.y, z), rotation_z=stall.rotation_z,
+        empty = factory.spawn(rng.choice(library.parked_car_ids()), (stall.x, stall.y, z), rotation_z=stall.rotation_z,
                                collection=collection)
         created.append(empty)
 
@@ -182,8 +142,7 @@ def build_parking_lot(spec: ParkingLotSpec, terrain_params=None, collection=None
 def _build_parking_asphalt(name, spec: ParkingLotSpec, height_at):
     import bpy
 
-    x0, x1 = spec.cx - spec.half_width, spec.cx + spec.half_width
-    y0, y1 = spec.cy - spec.half_depth, spec.cy + spec.half_depth
+    x0, x1, y0, y1 = -spec.half_width, spec.half_width, -spec.half_depth, spec.half_depth
     n_x = max(1, math.ceil((x1 - x0) / _ASPHALT_CELL_SIZE))
     n_y = max(1, math.ceil((y1 - y0) / _ASPHALT_CELL_SIZE))
 
@@ -191,8 +150,7 @@ def _build_parking_asphalt(name, spec: ParkingLotSpec, height_at):
     index_by_cell = {}
     for j in range(n_y + 1):
         for i in range(n_x + 1):
-            x = x0 + (x1 - x0) * i / n_x
-            y = y0 + (y1 - y0) * j / n_y
+            x, y = spec.box.world(x0 + (x1 - x0) * i / n_x, y0 + (y1 - y0) * j / n_y)
             index_by_cell[(i, j)] = len(verts)
             verts.append((x, y, height_at(x, y)))
 

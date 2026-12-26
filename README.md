@@ -2,7 +2,7 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPL%20v3-blue.svg)](LICENSE)
 
-![Kleinstadt, seed 7 - a street by day](docs/progression/v0.17.0-street-day.png)
+![Altstadt, seed 7 - houses around the market square](docs/progression/v0.18.0-old-town.jpg)
 
 **Procgen Maps** is a Blender add-on that generates a whole map in a few
 seconds: a city with streets, buildings, parks, a river and its bridges,
@@ -15,34 +15,40 @@ seed, and runs headless as well as in the editor. Targets Blender 4.2+
 
 | | |
 |---|---|
-| ![Rain at night](docs/progression/v0.16.0-rain-night.png) | ![River by day](docs/progression/v0.17.0-river.png) |
-| ![Countryside](docs/progression/v0.15.0-hero-countryside.png) | ![Overview at night](docs/progression/v0.16.0-overview-night.png) |
+| ![Kleinstadt by the river](docs/progression/v0.18.0-kleinstadt.jpg) | ![Altstadt on a winter night](docs/progression/v0.18.0-winter-night.jpg) |
+| ![Following a car through the rain](docs/progression/v0.18.0-rain.jpg) | ![A street by day](docs/progression/v0.17.0-street-day.png) |
 
 A 10 s flyover: [docs/progression/v0.15.0-flyover.mp4](docs/progression/v0.15.0-flyover.mp4).
 The full visual history, version by version, is in [`PROGRESSION.md`](PROGRESSION.md).
 
 ## What it generates
 
-**City.** Four archetype presets (Metropole, Kleinstadt, Dorf,
-Industrial) drive a pipeline of pure-Python planning stages - layout
-(jittered grid or irregular raster, always one connected street network)
--> zones -> street graph -> setbacks -> buildings -> parks -> props ->
-signage - followed by thin Blender build steps:
+**City.** Six presets (Metropole, Kleinstadt, Dorf, Industrial, Altstadt,
+Vorstadt) drive a pipeline of pure-Python planning stages - street layout
+-> zones -> street graph -> lots -> buildings -> parks -> traffic -> props
+-> signage - followed by thin Blender build steps:
 
+- **Layouts**: grid, uneven grid, organic, radial - bent by a *Curvature*
+  slider - or your own: **Edit Streets** turns the network into Blender
+  curves to move, delete and draw, then Generate builds the city around them.
 - **Streets**: one mesh for the whole network; asphalt with procedural
   markings (dashed/double centre lines, lane dividers, zebra crossings,
   wear), raised sidewalks with curbs and corner pieces, intersection
   fans, parked cars in the kerbside lane, lamps and trees on the
   sidewalk. The terrain is sunk under every street so no ground pokes
   through.
-- **Buildings**: 12 facade archetypes (glass tower, office block, brick
+- **Buildings** stand on lots and face their street, in ten shapes (L, U, T,
+  courtyard, forecourt, cut or rounded corner, octagon, stepped tower ...)
+  and several wall colors: 12 facade archetypes (glass tower, office block, brick
   commercial, apartment slab/tower, townhouse, cottage, shopfront,
   warehouse, factory hall, industrial tower, mixed use) extruded floor by
   floor with real window columns, balconies, awnings and sign boards,
   flat / gabled / hipped / sawtooth roofs with tanks and masts, furnished
   ground floors behind transmissive glass, and a shared weathered facade
-  shader. Five special buildings (supermarket with parking lot, police
-  station, hospital with helipad, fire station, school) with lit signs.
+  shader. Seven special buildings (supermarket with parking lot, police
+  station, hospital with helipad, fire station, school, church, town hall).
+- **Life**: moving cars that never touch each other, chimney smoke, birds,
+  wind, rain and snowfall, three **seasons** with snow cover and bare trees.
 - **Night mode**: lit windows that read as apartments and office floors
   (warm/cool, dark floors, contiguous runs), point lights on every lamp,
   the sun dipped below the horizon - one toggle, no regenerate.
@@ -68,6 +74,9 @@ staircases, in a crypt, cave or castle theme: doors with lintels,
 pillared halls, a boss dais, sarcophagi / boulders / banners, wall
 torches and a fill light per room.
 
+**Camera flights.** Orbit the city, fly over its roofs or follow a car - as
+an animated camera or rendered to an MP4.
+
 **Rendering.** A procedural physical sky (no HDRI), AgX colour
 management, one shared aerial-perspective node group, lighting presets
 (Afternoon, Midday, Golden Hour, Soft Overcast) with live sun / exposure
@@ -77,15 +86,15 @@ denoised) and an interior view through a building's entrance.
 **Export.** glTF/GLB with a City / Terrain / Dungeon hierarchy, box
 colliders for buildings and props, trimesh colliders for ground, streets,
 bridges and dungeon rooms, `_LOD0`/`_LOD1` groups and a navmesh-friendly
-walkable mesh, in Godot (`-col`, `-colonly`, `-navmesh`) or Unity (`_col`,
+walkable mesh, one looping clip per moving car, in Godot (`-col`, `-colonly`, `-navmesh`) or Unity (`_col`,
 `Collision` group) naming - the Blender scene is left untouched. Also
 FBX, USDZ, a top-down SVG map and a JSON stats sidecar.
 
 **Quality.** **Validate Map** checks a generated map for overlaps,
 props or signs on the asphalt, disconnected streets, terrain above a
 road surface, anything in the river, floating or buried objects and
-orphan datablocks. The same validator runs in the test suite over 50
-seeds x 4 presets, the dungeon's over 50 seeds x 3 themes; every bug fix
+orphan datablocks. The same validator runs in the test suite over
+twelve cities of each preset, the dungeon's over 50 seeds x 3 themes; every bug fix
 has a regression test. Custom presets save the whole panel state as JSON.
 
 ## Installation
@@ -107,10 +116,10 @@ on purpose.
 
 1. Press `N` in the 3D Viewport and open the **Procgen Maps** tab.
 2. Pick a preset and a seed (the dice button picks a random one).
-3. Click **Generate All**. A Kleinstadt takes about ten seconds the first
-   time (the textures are computed once), a Metropole about twenty; the viewport switches to Material Preview with the scene's
-   sky so you see the real materials. The console prints one timed line
-   per stage.
+3. Click **Generate All**. On the development PC a Kleinstadt takes about
+   three seconds and a Metropole six; the viewport switches to Material
+   Preview with the scene's sky so you see the real materials. The console
+   prints one timed line per stage. Press Play to see the traffic.
 4. Try **Night Mode**, the **Lighting** presets and sliders (they apply
    live), and **Generate Dungeon** with a theme and level count.
 5. Pick a level in the **Graphics** panel, then fine-tune the sliders.
@@ -132,14 +141,14 @@ test in `procgen_maps/tests/blender_integration/`.
 
 ```
 procgen_maps/
-  config/        presets (the four archetypes), global settings, custom-preset files
+  config/        presets (the six archetypes), global settings, custom-preset files
   generators/    terrain, landscape (fields/hedges/woods), city/ (layout, zones, streets,
                  buildings, parks, water, props, signage, countryside, ...), dungeon
   materials/     PBR texture generator and procedural shaders: facade, window, roof, road, sidewalk, terrain, props,
                  dungeon, sky world, aerial perspective
   assets/        prop, foliage and ground cover meshes, Geometry Nodes scatter, LOD
-  rendering/     camera framing, showcase render, sun, reflections, volumetrics,
-                 bloom and color grading
+  rendering/     camera framing and flights, showcase render, sun, reflections, volumetrics,
+                 weather and other effects, bloom and color grading
   exporters/     game glTF with textures, FBX, USDZ, SVG, JSON, texture maps + LUTs
   ui/            property group, operators, panels
   validation.py  the map validator (pure-Python plan checks + scene checks)
@@ -155,7 +164,7 @@ is next; `CHANGELOG.md` what changed per version.
 
 ```
 pip install numpy pytest
-python -m pytest procgen_maps -q                       # ~320 tests, pure Python
+python -m pytest procgen_maps -q                       # ~490 tests, pure Python
 blender --background --factory-startup \
     --python procgen_maps/tests/blender_integration/run_smoke_tests.py
 ```
@@ -163,7 +172,7 @@ blender --background --factory-startup \
 The smoke test registers the add-on, generates terrain / city / dungeon
 twice (leak check), validates, exports every format, re-imports the GLB
 and renders two tiny Cycles frames; it exits non-zero on any failure. Add
-`-- --parts=core,graphics` (also `gltf`, `exports`, `fbx`, `render`) to run
+`-- --parts=core,graphics` (also `living`, `gltf`, `exports`, `fbx`, `render`) to run
 only some parts, for example several Blender processes side by side.
 Read `ARCHITECTURE.md` before sending a pull request.
 

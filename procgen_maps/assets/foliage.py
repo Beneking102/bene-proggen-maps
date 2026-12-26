@@ -182,3 +182,32 @@ def fern(fronds: int, length: float, seed: str):
                 tip = _unit((out[0] * 0.5 + side[0] * sign, out[1] * 0.5 + side[1] * sign, -0.15))
                 leaves.rhombus(point, tip, out, leaflet, leaflet * 0.36, _unit((out[0] * 0.4, out[1] * 0.4, 1.0)))
     return leaves.result()
+
+
+def branches(height: float, radius: float, trunk_radius: float, seed: str, twigs: bool = True):
+    """A leafless tree as bars [(start, end, radius at the start, radius at
+    the end)]: trunk, limbs, branches and - with `twigs` - thin ends."""
+    rng = random.Random(f"branches:{seed}")
+    bars = []
+
+    def grow(start, direction, length, thick, level):
+        bend = _unit(_add(direction, _random_direction(rng), 0.22))
+        middle, end = _add(start, direction, length * 0.5), None
+        end = _add(middle, bend, length * 0.5)
+        bars.append((start, middle, thick, thick * 0.8))
+        bars.append((middle, end, thick * 0.8, thick * 0.55))
+        if level == (4 if twigs else 3):
+            return
+        for k in range(3):
+            out = _unit(_add(_add(bend, _random_direction(rng), 0.85), (0.0, 0.0, 0.25)))
+            grow(end if k else middle, out, length * rng.uniform(0.52, 0.72), thick * 0.46, level + 1)
+
+    fork = height * 0.38
+    bars.append(((0.0, 0.0, -0.1), (0.0, 0.0, fork), trunk_radius, trunk_radius * 0.72))
+    count, turn = 5, rng.uniform(0.0, math.tau)
+    for i in range(count):
+        angle = turn + math.tau * i / count + rng.uniform(-0.3, 0.3)
+        lean = rng.uniform(0.45, 0.85) if i else 0.12
+        way = _unit((math.cos(angle) * lean, math.sin(angle) * lean, 1.0))
+        grow((0.0, 0.0, fork * rng.uniform(0.85, 1.0)), way, (radius + height * 0.30) * rng.uniform(0.42, 0.52), trunk_radius * 0.42, 1)
+    return bars

@@ -24,12 +24,14 @@ _SUBDIRECTORY = os.path.join("procgen_maps", "presets")
 # on purpose: they describe the last run, not a setup.
 PRESET_FIELDS = (
     "preset", "seed", "use_terrain", "enable_parks", "enable_commercial", "enable_cars", "enable_water",
+    "layout_mode", "city_radius", "block_size", "curvature", "lot_width", "openness", "density", "height_scale", "enable_outskirts", "traffic",
+    "show_smoke", "show_birds", "wind", "weather", "weather_strength", "season", "snow_cover", "clouds",
     "night_mode", "dungeon_theme", "dungeon_levels",
     "lighting_preset", "sun_elevation", "sun_rotation", "night_sun_elevation", "sun_energy_day",
     "sun_energy_night", "window_emission_strength", "street_lamp_energy", "haze_strength", "exposure_day",
     "exposure_night",
     "showcase_angle", "showcase_width", "showcase_height", "showcase_samples", "showcase_device",
-    "export_directory", "export_collision", "export_naming", "export_lods", "export_walkable", "export_materials", "graphics_level",
+    "export_directory", "export_collision", "export_naming", "export_lods", "export_walkable", "export_materials", "export_animations", "graphics_level",
 ) + GRAPHICS_FIELDS
 
 _UNSAFE = re.compile(r"[^A-Za-z0-9 _\-\.]+")

@@ -15,13 +15,18 @@ calls:
 A frame has its origin at a wall's lower left corner seen from outside,
 `s` along the wall, `d` outward from it and `z` up.
 
-What a facade looks like is data: one `FacadeStyle` per facade type.
+What a facade looks like is data: one `FacadeStyle` per facade type. The
+shape of a building is data, too: its `masses` (massing.py), outlines with
+any number of corners at any angle. Everything here is built in the
+building's own coordinates; the object carries position and rotation.
 """
 import math
 from dataclasses import dataclass, replace
-from typing import Dict, List, NamedTuple
+from typing import Dict, List, NamedTuple, Tuple
 
 import numpy as np
+
+from . import massing
 
 # Material slots of a building mesh.
 WALL, WINDOW, ROOF, TRIM, PAINT, STONE = range(6)
@@ -30,7 +35,7 @@ ROOF_PITCH = 0.42            # ridge height per meter of the short span
 EAVE, GABLE_OVERHANG = 0.45, 0.35
 ROOF_THICKNESS = 0.16
 PARAPET_WIDTH, PARAPET_DROP = 0.4, 0.5
-FOUNDATION = 0.35            # meters the plinth reaches below the ground
+FOUNDATION = 1.0             # meters the plinth reaches below the ground: neighbours on a slope stand at different heights
 SILL_FLOORS = 6              # single window sills up to this height, bands above
 SIMPLE, STANDARD, FULL = range(3)    # detail levels, see build()
 DEEP_FLOORS = 10             # STANDARD: from this floor up panes sit on the wall, nobody sees the reveal from the street
@@ -77,8 +82,14 @@ STYLES: Dict[str, FacadeStyle] = {
     "hospital": FacadeStyle(side=0.30, reveal=0.14, bands=True),
     "fire_station": FacadeStyle(side=0.70, sill=1.6, reveal=0.20, front="gate", piers="corners", cornice=0.20),
     "school": FacadeStyle(side=0.35, reveal=0.20, sills=True, bands=True, cornice=0.20, white_frames=1.0),
+    "church": FacadeStyle(side=1.10, sill=1.0, head=0.55, max_width=1.0, reveal=0.30, front="portal", piers="bays",
+                          plinth=0.8),
+    "town_hall": FacadeStyle(side=0.75, max_width=1.3, reveal=0.25, front="portal", sills=True, bands=True, cornice=0.35,
+                             piers="corners", plinth=0.8, white_frames=1.0),
 }
 DEFAULT_STYLE = FacadeStyle()
+_SMOKING_CHIMNEYS = 0.35
+_FACTORY_STACKS = 0.6
 TALL_FLOORS = 8              # above this a house turns into a high-rise
 
 
@@ -97,13 +108,14 @@ def style_for(plan) -> FacadeStyle:
 
 class BuildingMesh(NamedTuple):
     """Quads only, four vertices each (flat shading, no shared vertices)."""
-    verts: np.ndarray            # (4n, 3) world meters
+    verts: np.ndarray            # (4n, 3) meters in the building's own coordinates
     slots: np.ndarray            # (n,) material slot per face
     lit: np.ndarray              # (n,) how brightly a pane glows at night
     warm: np.ndarray             # (n,) how warm that light is
     room: np.ndarray             # (n,) 1 = the window shader paints a room behind the pane, 0 = clear glass
     seed: np.ndarray             # (n,) a random number per pane
     corner: np.ndarray           # (4n, 4) meters to a pane's left, bottom, right and top edge
+    vents: tuple = ()            # (x, y, z, size) of every chimney mouth that smokes
 
 
 class _Frame(NamedTuple):
@@ -128,6 +140,12 @@ class Builder:
     def __init__(self):
         self._frames: List[_Frame] = []
         self._rows: List[_Rows] = []
+        self._vents: List[Tuple[float, ...]] = []
+
+    def vent(self, frame, s, d, z, size):
+        """Smoke rises from this point (rendering/effects.py)."""
+        f = self._frames[frame]
+        self._vents.append(tuple(o + s * a + d * n for o, a, n in zip(f.origin, f.along, f.out))[:2] + (f.origin[2] + z, size))
 
     def frame(self, origin, along, out) -> int:
         """Register a frame and return its handle."""
@@ -155,22 +173,24 @@ class Builder:
 
     def result(self) -> BuildingMesh:
         """All primitives as one mesh."""
-        parts = []
-        for frame, rows in zip(self._frames, self._rows):
-            local = [_rect_faces(rows.rects), _opening_faces(rows.openings), _box_faces(rows.boxes), _quad_faces(rows.quads)]
-            local = [part for part in local if part is not None]
-            if not local:
-                continue
-            points = np.concatenate([part[0] for part in local])
-            basis = np.array((frame.along, frame.out, (0.0, 0.0, 1.0)))
-            parts.append((points.reshape(-1, 3) @ basis + np.array(frame.origin), np.concatenate([p[1] for p in local]),
-                          np.concatenate([p[2] for p in local]), np.concatenate([p[3] for p in local])))
-        verts, slots, pane, corner = (np.concatenate(column) for column in zip(*parts))
-        return BuildingMesh(verts.astype(np.float32), slots.astype(np.int32), *pane.astype(np.float32).T,
-                            corner.reshape(-1, 4).astype(np.float32))
+        parts, owner = [], []           # per kind of primitive: its faces, and the frame each face belongs to
+        for kind, faces_of in (("rects", _rect_faces), ("openings", _opening_faces), ("boxes", _box_faces), ("quads", _quad_faces)):
+            lists = [getattr(rows, kind) for rows in self._rows]
+            rows = [row for found in lists for row in found]
+            if rows:
+                *part, source = faces_of(rows)
+                parts.append(part)
+                owner.append(np.repeat(np.arange(len(lists)), [len(found) for found in lists])[source])
+        points, slots, pane, corner = (np.concatenate(column) for column in zip(*parts))
+        owner = np.concatenate(owner)
+        basis = np.array([(frame.along, frame.out, (0.0, 0.0, 1.0)) for frame in self._frames], dtype=np.float64)
+        origin = np.array([frame.origin for frame in self._frames], dtype=np.float64)
+        verts = np.matmul(points, basis[owner]) + origin[owner][:, None, :]
+        return BuildingMesh(verts.reshape(-1, 3).astype(np.float32), slots.astype(np.int32), *pane.astype(np.float32).T,
+                            corner.reshape(-1, 4).astype(np.float32), tuple(self._vents))
 
 
-# Every _*_faces function returns (points (n, 4, 3), slots (n,), pane (n, 4), corner (n, 4, 4)) or None.
+# Every _*_faces function returns (points (n, 4, 3), slots (n,), pane (n, 4), corner (n, 4, 4), row each face came from (n,)).
 
 def _plain(points, slots):
     count = len(points)
@@ -190,19 +210,15 @@ def _pane_corners(width, height):
 
 
 def _rect_faces(rows):
-    if not rows:
-        return None
     s0, s1, z0, z1, d, slot = np.array(rows).T
-    return _plain(_stack((s0, d, z0), (s1, d, z0), (s1, d, z1), (s0, d, z1)), slot)
+    return *_plain(_stack((s0, d, z0), (s1, d, z0), (s1, d, z1), (s0, d, z1)), slot), np.arange(len(rows))
 
 
 def _opening_faces(rows):
-    if not rows:
-        return None
     s0, s1, z0, z1, depth, slot, lit, warm, room, seed = np.array(rows).T
     front, back = np.zeros_like(depth), -depth
     pane = (_stack((s0, back, z0), (s1, back, z0), (s1, back, z1), (s0, back, z1)), slot,
-            np.stack((lit, warm, room, seed), axis=-1), _pane_corners(s1 - s0, z1 - z0))
+            np.stack((lit, warm, room, seed), axis=-1), _pane_corners(s1 - s0, z1 - z0), np.arange(len(rows)))
     deep = depth > 0.0
     if not deep.any():
         return pane
@@ -212,13 +228,11 @@ def _opening_faces(rows):
         _stack((s0, back, z1), (s1, back, z1), (s1, front, z1), (s0, front, z1)),     # top, facing down
         _stack((s0, front, z0), (s0, back, z0), (s0, back, z1), (s0, front, z1)),     # left, facing right
         _stack((s1, back, z0), (s1, front, z0), (s1, front, z1), (s1, back, z1))))    # right, facing left
-    sides = _plain(reveal, np.full(len(reveal), float(WALL)))
+    sides = *_plain(reveal, np.full(len(reveal), float(WALL))), np.tile(np.flatnonzero(deep), 4)
     return tuple(np.concatenate(pair) for pair in zip(sides, pane))
 
 
 def _box_faces(rows):
-    if not rows:
-        return None
     s0, s1, d0, d1, z0, z1, slot, mitre0, mitre1, open_back = np.array(rows).T
     # Ends follow the 45 degree line of a building corner where mitred.
     near0, near1 = s0 - d0 * mitre0, s1 + d0 * mitre1
@@ -230,12 +244,11 @@ def _box_faces(rows):
         (_stack((near0, d0, z0), (far0, d1, z0), (far0, d1, z1), (near0, d0, z1)), mitre0 == 0.0),
         (_stack((far1, d1, z0), (near1, d0, z0), (near1, d0, z1), (far1, d1, z1)), mitre1 == 0.0),
         (_stack((near1, d0, z0), (near0, d0, z0), (near0, d0, z1), (near1, d0, z1)), open_back == 0.0))
-    return _plain(np.concatenate([points[keep] for points, keep in faces]), np.concatenate([slot[keep] for _p, keep in faces]))
+    source = np.concatenate([np.flatnonzero(keep) for _points, keep in faces])
+    return *_plain(np.concatenate([points[keep] for points, keep in faces]), slot[source]), source
 
 
 def _quad_faces(rows):
-    if not rows:
-        return None
     points = np.array([row[0] for row in rows], dtype=np.float64)
     hint = np.array([row[1] for row in rows], dtype=np.float64)
     # The frame is left-handed (along x out = down), so the cross product points to the back.
@@ -246,7 +259,7 @@ def _quad_faces(rows):
     width = np.linalg.norm(points[:, 1] - points[:, 0], axis=1)
     height = np.linalg.norm(points[:, 3] - points[:, 0], axis=1)
     return points, np.array([row[2] for row in rows], dtype=np.float64), np.array([row[3] for row in rows], dtype=np.float64), \
-        _pane_corners(width, height)
+        _pane_corners(width, height), np.arange(len(rows))
 
 
 # --- facade planning -------------------------------------------------------------
@@ -264,20 +277,66 @@ def column_pattern(rng, columns: int, frequency: float) -> List[bool]:
 
 @dataclass
 class _Context:
-    """What the wall, front and roof functions share for one building."""
+    """What the wall, front and roof functions share for one mass of a building."""
     b: Builder
     plan: object
     style: FacadeStyle
+    mass: massing.Mass
     walls: List[int]             # frame handles, front first, counter-clockwise
     lengths: List[float]
+    ends: List[tuple]            # per wall the mitres of its two ends: tan of half the corner, 0 at a neighbour
+    blocked: List[float]         # per wall the height up to which a neighbour stands against it
     detail: int                  # SIMPLE | STANDARD | FULL
     rng: object                  # details
     top: float                   # wall height
+    lift: float                  # height of this mass's lowest floor above the ground
+
+    @property
+    def grounded(self):
+        """Whether it stands on the ground."""
+        return self.mass.base == 0
 
 
-def build(plan, base_z: float, roof_shape: str = "flat", parapet: bool = False, detail: int = STANDARD,
+def _context(b, plan, style, mass, detail, rng):
+    walls, lengths, ends, blocked = [], [], [], []
+    lift, top = mass.base * plan.floor_height, mass.floors * plan.floor_height
+    for ring in mass.rings:
+        count = len(ring)
+        headings, first = [], len(walls)
+        for i, (x, y) in enumerate(ring):
+            nx, ny = ring[(i + 1) % count]
+            length = math.hypot(nx - x, ny - y)
+            along = ((nx - x) / length, (ny - y) / length, 0.0)
+            headings.append(math.atan2(along[1], along[0]))
+            walls.append(b.frame((x, y, lift), along, (along[1], -along[0], 0.0)))
+            lengths.append(length)
+            blocked.append(max(0.0, _neighbour_height(plan, (x, y), (nx, ny)) - lift))
+        turns = [math.tan(math.remainder(headings[i] - headings[i - 1], math.tau) / 2.0) for i in range(count)]
+        for i in range(count):
+            shut = blocked[first + i] > 0.0
+            before, after = blocked[first + i - 1] > 0.0, blocked[first + (i + 1) % count] > 0.0
+            ends.append((0.0 if shut != before else turns[i], 0.0 if shut != after else turns[(i + 1) % count]))
+    return _Context(b, plan, style, mass, walls, lengths, ends, blocked, detail, rng, top, lift)
+
+
+def _neighbour_height(plan, a, b) -> float:
+    """How high the lowest building stands that covers the whole wall a-b from outside; 0 if a part of it is free."""
+    neighbours = getattr(plan, "neighbours", ())
+    if not neighbours:
+        return 0.0
+    length = math.dist(a, b)
+    nx, ny = (b[1] - a[1]) / length, -(b[0] - a[0]) / length
+    lowest = math.inf
+    for t in (0.1, 0.5, 0.9):
+        x, y = a[0] + (b[0] - a[0]) * t + nx * 0.8, a[1] + (b[1] - a[1]) * t + ny * 0.8
+        lowest = min(lowest, max((height for box, height in neighbours if box.distance(x, y) == 0.0), default=0.0))
+    return lowest
+
+
+def build(plan, roof_shape: str = "flat", parapet: bool = False, detail: int = STANDARD,
           lighting=None, rngs=None) -> BuildingMesh:
-    """The complete shell of `plan` (a buildings.BuildingPlan).
+    """The complete shell of `plan` (a buildings.BuildingPlan), in its own
+    coordinates: the middle of the plan at the origin, the ground at z = 0.
 
     `lighting(rng, columns, floor_state)` and `lighting.floor(rng)` plan the
     night lights (buildings.py passes its own rules); `rngs(purpose)` gives
@@ -287,58 +346,69 @@ def build(plan, base_z: float, roof_shape: str = "flat", parapet: bool = False, 
     models every floor alike."""
     style = style_for(plan)
     b = Builder()
-    walls, lengths = [], []
-    count = len(plan.footprint)
-    for i, (x, y) in enumerate(plan.footprint):
-        nx, ny = plan.footprint[(i + 1) % count]
-        length = math.hypot(nx - x, ny - y)
-        along = ((nx - x) / length, (ny - y) / length, 0.0)
-        walls.append(b.frame((x, y, base_z), along, (along[1], -along[0], 0.0)))
-        lengths.append(length)
-    top = plan.floors * plan.floor_height
-    ctx = _Context(b, plan, style, walls, lengths, detail, rngs("facade"), top)
-
-    balconies = _plan_balconies(ctx, rngs("balconies"))
-    _walls(ctx, rngs("windows"), rngs("lights"), lighting, balconies)
-    for floor, side in balconies:
-        _balcony(ctx, floor, side)
-    if detail:
-        _bands_and_piers(ctx, roof_shape, parapet)
-    roof = _Roof(ctx, base_z)
-    getattr(roof, roof_shape)(**({"parapet": parapet} if roof_shape == "flat" else {}))
+    details, windows, lights, balcony_rng = (rngs(purpose) for purpose in ("facade", "windows", "lights", "balconies"))
+    for number, mass in enumerate(plan.masses):
+        ctx = _context(b, plan, style, mass, detail, details)
+        shape = mass.roof or roof_shape
+        if shape == "hip" and len(mass.rects) > 1:
+            shape = "gable"
+        balconies = _plan_balconies(ctx, balcony_rng)
+        _walls(ctx, windows, lights, lighting, balconies, main=number == 0)
+        for floor, side in balconies:
+            _balcony(ctx, floor, side)
+        if detail:
+            _bands_and_piers(ctx, shape, main=number == 0)
+        if detail and number == 0 and plan.facade.key in ("factory_hall", "industrial_tower"):
+            _smoke_stack(_Deck(ctx, mass.rects[0]))
+        if shape in ("flat", "sawtooth") and (shape == "flat" or len(mass.rects) > 1):
+            _FlatRoof(ctx, parapet or mass.carries or len(plan.masses) > 1).build()
+            continue
+        for index, rect in enumerate(mass.rects):
+            roof = _Roof(ctx, rect, joined=None if index == 0 else mass.rects[0])
+            getattr(roof, shape)()
     return b.result()
 
 
-def _walls(ctx, window_rng, light_rng, lighting, balconies):
-    plan, style, fh = ctx.plan, ctx.style, ctx.plan.floor_height
+def _walls(ctx, window_rng, light_rng, lighting, balconies, main):
+    plan, style, fh, mass = ctx.plan, ctx.style, ctx.plan.floor_height, ctx.mass
     patterns = []
     for length in ctx.lengths:
         columns = max(1, round(length / plan.facade.width_pitch))
-        patterns.append(column_pattern(window_rng, columns, plan.facade.window_frequency))
+        patterns.append(column_pattern(window_rng, columns, plan.facade.window_frequency) if columns > 1 else [True])
     sills = ctx.detail and style.sills and plan.floors <= SILL_FLOORS
-    deep = {SIMPLE: 0, STANDARD: DEEP_FLOORS, FULL: plan.floors}[ctx.detail]     # floors with cut openings
+    deep = {SIMPLE: 0, STANDARD: DEEP_FLOORS, FULL: plan.floors}[ctx.detail] - mass.base     # floors with cut openings
+    blind = [int(blocked / fh + 0.35) for blocked in ctx.blocked]                            # floors behind a neighbour
+    front = main and ctx.grounded
     for side, (wall, length) in enumerate(zip(ctx.walls, ctx.lengths)):
-        ctx.b.rect(wall, 0.0, length, max(deep, 0 if side else 1) * fh, ctx.top)
-    for floor in range(plan.floors):
+        flat = max(deep, 1 if front and side == 0 else 0)
+        if blind[side] and blind[side] <= flat:
+            ctx.b.rect(wall, 0.0, length, 0.0, blind[side] * fh)
+        elif blind[side]:
+            flat = 0
+        ctx.b.rect(wall, 0.0, length, flat * fh, ctx.top)
+    for floor in range(mass.floors):
         state = lighting.floor(light_rng) if lighting else "dark"
         for side, (wall, length, pattern) in enumerate(zip(ctx.walls, ctx.lengths, patterns)):
             lights = lighting(light_rng, len(pattern), state) if lighting else [(0.0, 0.0)] * len(pattern)
-            if floor == 0 and side == 0:
+            if floor == 0 and side == 0 and front:
                 _front(ctx, wall, length, pattern, lights)
+                continue
+            if floor < blind[side]:
                 continue
             z = floor * fh
             french = (floor, side) in balconies
             low = z + (0.06 if french else min(style.sill, fh * 0.45))
             openings = []
             bay = length / len(pattern)
+            margin = style.side if bay > 2.2 or style.side < 0.2 else min(style.side, bay * 0.16)     # narrow facets keep a window
             for column, glazed in enumerate(pattern):
-                width = min(bay - 2.0 * style.side, style.max_width)
+                width = min(bay - 2.0 * margin, style.max_width)
                 if not glazed or width < 0.5:
                     continue
                 middle = (column + 0.5) * bay
                 openings.append((middle - width / 2.0, middle + width / 2.0, low, z + fh - style.head, WINDOW, lights[column]))
-            if floor < deep:
-                _wall_strip(ctx, wall, length, z, z + fh, openings, room=1.0 if floor else 0.0)
+            if floor < deep and blind[side] <= max(deep, 0):
+                _wall_strip(ctx, wall, length, z, z + fh, openings, room=1.0 if floor + mass.base else 0.0)
             else:
                 for s0, s1, z0, z1, slot, light in openings:
                     ctx.b.opening(wall, s0, s1, z0, z1, FLUSH, slot, light, 1.0, ctx.rng.random())
@@ -383,7 +453,7 @@ LOBBY_LIGHT = (0.8, 1.0)
 
 def _front(ctx, wall, length, pattern, lights):
     kind = ctx.style.front if length >= 3.0 else "house"
-    {"shop": _shop_front, "lobby": _lobby_front, "gate": _gate_front, "house": _house_front}[kind](
+    {"shop": _shop_front, "lobby": _lobby_front, "gate": _gate_front, "house": _house_front, "portal": _portal_front}[kind](
         ctx, wall, length, pattern, lights)
 
 
@@ -471,6 +541,26 @@ def _house_front(ctx, wall, length, pattern, lights):
                 _shutters(ctx, wall, s0, s1, z0, z1)
 
 
+def _portal_front(ctx, wall, length, pattern, lights):
+    """A stone portal over a flight of steps, windows on both sides if there is room."""
+    b, style, fh = ctx.b, ctx.style, ctx.plan.floor_height
+    middle, half, high = length / 2.0, min(0.95, length * 0.22), min(fh - 0.5, 3.0)
+    openings = [(middle - half, middle + half, 0.30, high, PAINT, (0.0, 0.0))]
+    bay = length / len(pattern)
+    for column in range(len(pattern)):
+        at, width = (column + 0.5) * bay, min(bay - 2.0 * style.side, style.max_width)
+        if width >= 0.5 and abs(at - middle) > half + width / 2.0 + 0.7:
+            openings.append((at - width / 2.0, at + width / 2.0, max(1.1, style.sill), fh - style.head, WINDOW, lights[column]))
+    _wall_strip(ctx, wall, length, 0.0, fh, sorted(openings), room=1.0, depth=0.35)
+    if not ctx.detail:
+        return
+    for k, reach in enumerate((1.5, 1.1, 0.7)):
+        b.box(wall, middle - half - 0.3 - reach * 0.3, middle + half + 0.3 + reach * 0.3, 0.0, reach, -FOUNDATION, 0.10 * (k + 1), STONE)
+    for a, c in ((middle - half - 0.35, middle - half), (middle + half, middle + half + 0.35)):
+        b.box(wall, a, c, 0.0, 0.22, 0.0, high, STONE)
+    b.box(wall, middle - half - 0.50, middle + half + 0.50, 0.0, 0.34, high, high + 0.28, STONE)
+
+
 def _gate_front(ctx, wall, length, _pattern, _lights):
     b, fh = ctx.b, ctx.plan.floor_height
     width, high = 3.4, min(fh * 0.62, 3.6)
@@ -500,12 +590,17 @@ def _gate_front(ctx, wall, length, _pattern, _lights):
 
 def _plan_balconies(ctx, rng):
     """{(floor, wall index)} that get a balcony: front and sometimes the back."""
-    plan = ctx.plan
-    if not plan.facade.balconies or plan.floors < 2 or rng.random() >= 0.75 or ctx.lengths[0] < 3.2:
+    plan, mass = ctx.plan, ctx.mass
+    if not plan.facade.balconies or mass.floors < 2 or rng.random() >= 0.75 or ctx.lengths[0] < 3.2:
         return []
-    sides = [0] if rng.random() < 0.5 else [0, 2]
+    others = [i for i, length in enumerate(ctx.lengths[1:], 1) if length > 6.0 and not ctx.blocked[i]
+              and ctx.ends[i][0] > 0.4 and ctx.ends[i][1] > 0.4]        # no balconies that meet in an inner corner
+    back = max(others, key=lambda i: ctx.lengths[i], default=None)
+    sides = [0] if rng.random() < 0.5 or back is None else [0, back]
+    if min(ctx.ends[0]) < 0.0:
+        sides = sides[1:]
     every = 1 if rng.random() < 0.6 else 2
-    return [(floor, side) for floor in range(1, plan.floors, every) for side in sides]
+    return [(floor, side) for floor in range(1, mass.floors, every) for side in sides]
 
 
 def _balcony(ctx, floor, side):
@@ -529,77 +624,119 @@ def _balcony(ctx, floor, side):
             b.box(wall, s - 0.04, s + 0.04, 0.0, reach - 0.07, z, z + ctx.plan.floor_height - 0.18, WALL)
 
 
-def _bands_and_piers(ctx, roof_shape, parapet):
+def _bands_and_piers(ctx, roof_shape, main):
     b, style, plan, top = ctx.b, ctx.style, ctx.plan, ctx.top
-    fh, both = plan.floor_height, (1.0, 1.0)
-    for side, (wall, length) in enumerate(zip(ctx.walls, ctx.lengths)):
-        if style.plinth and side != 0:      # the front has doors down to the ground
-            b.box(wall, 0.0, length, 0.0, 0.06, -FOUNDATION, min(style.plinth, fh * 0.45 - 0.1), STONE, both)
-        else:
-            b.box(wall, 0.0, length, 0.0, 0.06, -FOUNDATION, 0.02, STONE, both)
+    fh = plan.floor_height
+    pipes = sorted(range(1, len(ctx.walls)), key=lambda i: -ctx.lengths[i])[:1] + [0]
+    for side, (wall, length, ends) in enumerate(zip(ctx.walls, ctx.lengths, ctx.ends)):
+        if ctx.blocked[side] >= top - 0.5 * fh:
+            continue                        # nobody sees this wall
+        door = main and side == 0
+        if ctx.grounded:
+            high = 0.02 if door or not style.plinth else min(style.plinth, fh * 0.45 - 0.1)      # the front has doors down to the ground
+            b.box(wall, 0.0, length, 0.0, 0.06, -FOUNDATION, high, STONE, ends)
         if style.bands:
-            for floor in range(1, plan.floors):
-                b.box(wall, 0.0, length, 0.0, 0.05, floor * fh - 0.12, floor * fh + 0.04, STONE, both)
-        if style.cornice:
+            for floor in range(1, ctx.mass.floors):
+                b.box(wall, 0.0, length, 0.0, 0.05, floor * fh - 0.12, floor * fh + 0.04, STONE, ends)
+        if style.cornice and roof_shape != "spire":
             reach = style.cornice
-            b.box(wall, 0.0, length, 0.0, reach * 0.45, top - 0.42, top - 0.22, STONE, both)
-            b.box(wall, 0.0, length, 0.0, reach, top - 0.22, top - 0.02, STONE, both)
-        low = 0.0 if side else fh
+            b.box(wall, 0.0, length, 0.0, reach * 0.45, top - 0.42, top - 0.22, STONE, ends)
+            b.box(wall, 0.0, length, 0.0, reach, top - 0.22, top - 0.02, STONE, ends)
+        low = fh if door else 0.0
         high = top - (0.42 if style.cornice else 0.0)
         columns = max(1, round(length / plan.facade.width_pitch))
-        if style.piers == "corners" and high > low:
-            for s0, s1, mitre in ((0.0, 0.40, (1.0, 0.0)), (length - 0.40, length, (0.0, 1.0))):
-                b.box(wall, s0, s1, 0.0, 0.07, low, high, STONE if style.front == "shop" else WALL, mitre)
+        square = tuple(end > 0.9 for end in ends)       # a pier marks the building's right-angled corners
+        if style.piers == "corners" and high > low and length > 2.0:
+            slot = STONE if style.front in ("shop", "portal") else WALL
+            if square[0]:
+                b.box(wall, 0.0, 0.40, 0.0, 0.07, low, high, slot, (ends[0], 0.0))
+            if square[1]:
+                b.box(wall, length - 0.40, length, 0.0, 0.07, low, high, slot, (0.0, ends[1]))
         elif style.piers == "bays" and high > low:
             for i in range(1, columns):
                 s = length * i / columns
                 b.box(wall, s - 0.22, s + 0.22, 0.0, 0.14, low, high, WALL)
-            b.box(wall, 0.0, 0.35, 0.0, 0.14, low, high, WALL, (1.0, 0.0))
-            b.box(wall, length - 0.35, length, 0.0, 0.14, low, high, WALL, (0.0, 1.0))
+            if square[0]:
+                b.box(wall, 0.0, 0.35, 0.0, 0.14, low, high, WALL, (ends[0], 0.0))
+            if square[1]:
+                b.box(wall, length - 0.35, length, 0.0, 0.14, low, high, WALL, (0.0, ends[1]))
         elif style.piers == "fins":
             for i in range(columns + 1):
                 s = min(max(length * i / columns, 0.04), length - 0.04)
-                b.box(wall, s - 0.04, s + 0.04, 0.0, 0.20, fh, top, TRIM)
-        if roof_shape in ("gable", "hip") and side in (0, 2):
+                b.box(wall, s - 0.04, s + 0.04, 0.0, 0.20, low, top, TRIM)
+        if roof_shape in ("gable", "hip") and side in pipes and length > 2.0:
             b.box(wall, 0.12, 0.21, 0.02, 0.11, 0.05, top - 0.05, TRIM)          # downpipe
 
 
 # --- roofs --------------------------------------------------------------------------
 
-class _Roof:
-    """Roof shapes in a frame centered on the footprint: `s` along the long
-    side, `d` across, z = 0 at the top of the walls."""
+class _Deck:
+    """A frame on top of one rectangle of a mass: `s` along its long side,
+    `d` across, z = 0 at the top of the walls."""
 
-    def __init__(self, ctx, base_z):
-        self.ctx, self.b = ctx, ctx.b
-        points = ctx.plan.footprint
-        long_side = 0 if ctx.lengths[0] >= ctx.lengths[1] else 1
-        (ax, ay), (cx, cy) = points[long_side], points[(long_side + 1) % len(points)]
-        length = ctx.lengths[long_side]
-        along = ((cx - ax) / length, (cy - ay) / length, 0.0)
-        center = (sum(p[0] for p in points) / len(points), sum(p[1] for p in points) / len(points), base_z + ctx.top)
-        self.frame = self.b.frame(center, along, (along[1], -along[0], 0.0))
-        self.long, self.short = length / 2.0, ctx.lengths[1 - long_side] / 2.0
-        self.ridge = 2.0 * self.short * ROOF_PITCH
+    def __init__(self, ctx, rect):
+        self.ctx, self.b, self.rect = ctx, ctx.b, rect
+        x0, y0, x1, y1 = rect
+        self.turned = y1 - y0 > x1 - x0 + 1e-6
+        along = (0.0, 1.0, 0.0) if self.turned else (1.0, 0.0, 0.0)
+        self.frame = self.b.frame(((x0 + x1) / 2.0, (y0 + y1) / 2.0, ctx.lift + ctx.top), along, (along[1], -along[0], 0.0))
+        self.long, self.short = max(x1 - x0, y1 - y0) / 2.0, min(x1 - x0, y1 - y0) / 2.0
 
-    # -- flat --
+    def local(self, s, d):
+        """A point of this frame in the building's coordinates."""
+        x0, y0, x1, y1 = self.rect
+        cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+        return (cx + d, cy + s) if self.turned else (cx + s, cy - d)
 
-    def flat(self, parapet=False):
-        """A flat deck, behind a parapet or with a metal edge; gear on top."""
-        b, ctx, drop = self.b, self.ctx, 0.0
-        inset = PARAPET_WIDTH if parapet else 0.0
-        if parapet:
-            drop = PARAPET_DROP
-            for wall, length in zip(ctx.walls, ctx.lengths):
-                inner = [(inset, ctx.top - drop), (length - inset, ctx.top - drop), (length - inset, ctx.top), (inset, ctx.top)]
-                b.quad(wall, [(s, -inset, z) for s, z in inner], (0, -1, 0), WALL)
-                b.box(wall, 0.0, length, -inset - 0.04, 0.05, ctx.top, ctx.top + 0.09, STONE, (1.0, 1.0), back=True)
-        elif ctx.detail:
-            for wall, length in zip(ctx.walls, ctx.lengths):
-                b.box(wall, 0.0, length, -0.18, 0.05, ctx.top - 0.20, ctx.top + 0.10, TRIM, (1.0, 1.0), back=True)
-        x, y = self.long - inset, self.short - inset
-        b.quad(self.frame, ((-x, -y, -drop), (x, -y, -drop), (x, y, -drop), (-x, y, -drop)), (0, 0, 1), ROOF)
-        if ctx.detail:
+
+def _smoke_stack(deck):
+    """A tall round factory chimney through the roof, near one end of the building."""
+    b, f, rng = deck.b, deck.frame, deck.ctx.rng
+    if deck.short < 5.0 or rng.random() > _FACTORY_STACKS:
+        return
+    s, d = rng.choice((-0.62, 0.62)) * deck.long, rng.choice((-1.0, 1.0)) * (deck.short - 2.2)
+    top, foot, sides = rng.uniform(9.0, 15.0), rng.uniform(0.85, 1.15), 12
+    ring = [(math.cos(math.tau * k / sides), math.sin(math.tau * k / sides)) for k in range(sides)]
+
+    def tube(z0, z1, r0, r1, slot):
+        for (c0, s0), (c1, s1) in zip(ring, ring[1:] + ring[:1]):
+            b.quad(f, ((s + c0 * r0, d + s0 * r0, z0), (s + c1 * r0, d + s1 * r0, z0), (s + c1 * r1, d + s1 * r1, z1),
+                       (s + c0 * r1, d + s0 * r1, z1)), (c0 + c1, s0 + s1, 0.0), slot)
+
+    mouth = foot * 0.68
+    tube(-0.5, top, foot, mouth, WALL)
+    for z in (top * 0.55, top - 0.5):
+        tube(z, z + 0.35, mouth * 1.02 + (foot - mouth) * (1.0 - z / top) + 0.08, mouth * 1.02 + (foot - mouth) * (1.0 - z / top) + 0.08, STONE)
+    for (c0, s0), (c1, s1) in zip(ring[::2], ring[2::2] + ring[:1]):              # the dark mouth
+        b.quad(f, ((s, d, top - 0.05), (s + c0 * mouth, d + s0 * mouth, top - 0.05), (s + (c0 + c1) * mouth * 0.52, d + (s0 + s1) * mouth * 0.52, top - 0.05),
+                   (s + c1 * mouth, d + s1 * mouth, top - 0.05)), (0, 0, 1), TRIM)
+    b.vent(f, s, d, top + 0.1, 1.0)
+
+
+class _FlatRoof(_Deck):
+    """A flat deck behind a parapet or with a metal edge, and what stands on it."""
+
+    def __init__(self, ctx, parapet):
+        super().__init__(ctx, ctx.mass.rects[0])
+        self.parapet = parapet
+
+    def build(self):
+        """Deck, edge and gear."""
+        b, ctx, inset, drop = self.b, self.ctx, 0.0, 0.0
+        if self.parapet:
+            inset, drop = PARAPET_WIDTH, PARAPET_DROP
+        for wall, length, ends in zip(ctx.walls, ctx.lengths, ctx.ends):
+            if self.parapet:
+                a, c = ends[0] * inset, length - ends[1] * inset
+                b.quad(wall, [(s, -inset, z) for s, z in ((a, ctx.top - drop), (c, ctx.top - drop), (c, ctx.top), (a, ctx.top))],
+                       (0, -1, 0), WALL)
+                b.box(wall, 0.0, length, -inset - 0.04, 0.05, ctx.top, ctx.top + 0.09, STONE, ends, back=True)
+            elif ctx.detail:
+                b.box(wall, 0.0, length, -0.18, 0.05, ctx.top - 0.20, ctx.top + 0.10, TRIM, ends, back=True)
+        ground = b.frame((0.0, 0.0, ctx.lift + ctx.top), (1.0, 0.0, 0.0), (0.0, -1.0, 0.0))
+        for corners in massing.fill(ctx.mass):
+            b.quad(ground, [(x, -y, -drop) for x, y in corners], (0, 0, 1), ROOF)
+        if ctx.detail and not ctx.mass.carries:
             self._gear(-drop)
 
     def _gear(self, z):
@@ -614,7 +751,7 @@ class _Roof:
                     b.box(f, s - 0.7, s + 0.7, d - 1.3, d + 1.3, z, z + 0.32, STONE, back=True)
                     b.quad(f, [(s + a * 0.6, d + c * 1.2, z + 0.33) for a, c in ((-1, -1), (1, -1), (1, 1), (-1, 1))],
                            (0, 0, 1), WINDOW, (0.3, 0.2, 0.0, 0.5))
-        elif ctx.plan.floors >= 3 and self.short > (8.5 if key == "hospital" else 5.5) and self.long > 5.5:
+        elif ctx.plan.floors >= 3 and self.short > (8.5 if key == "hospital" else 5.0) and self.long > 5.5:
             d1 = self.short - 0.9
             b.box(f, -1.6, 1.6, d1 - 2.4, d1, z, z + 2.3, WALL, back=True)
             b.box(f, -1.75, 1.75, d1 - 2.55, d1 + 0.15, z + 2.3, z + 2.42, STONE, back=True)
@@ -630,34 +767,89 @@ class _Roof:
             if count > 1:
                 b.box(f, start, start + (count - 1) * 1.9, d + 0.45, d + 0.75, z + 0.25, z + 0.55, TRIM, back=True)
 
-    # -- pitched --
+
+class _Roof(_Deck):
+    """Pitched roofs over one rectangle. A wing (`joined` = the main
+    rectangle it grows out of) runs its roof into the main one."""
+
+    def __init__(self, ctx, rect, joined=None):
+        super().__init__(ctx, rect)
+        self.ridge = 2.0 * self.short * ROOF_PITCH
+        self.inner = 0.0                    # -1 / 1: the end that disappears in the main roof
+        self.reach = 0.0
+        if joined is not None:
+            x0, y0, x1, y1 = joined
+            ends = [self.local(end * (self.long + 0.05), 0.0) for end in (-1.0, 1.0)]
+            for end, (x, y) in zip((-1.0, 1.0), ends):
+                if x0 <= x <= x1 and y0 <= y <= y1:
+                    self.inner, self.reach = end, min(x1 - x0, y1 - y0) / 2.0
+
+    def _free(self, s, d):
+        """Whether the roof may stick out beyond this point: no neighbour, no other wing."""
+        x, y = self.local(s, d)
+        neighbours = getattr(self.ctx.plan, "neighbours", ())
+        return not any(box.distance(x, y) < 0.25 and height > self.ctx.lift for box, height in neighbours) and \
+            not any(x0 < x < x1 and y0 < y < y1 for x0, y0, x1, y1 in self.ctx.mass.rects)
 
     def _surface(self, d):
         """Height of the roof's top surface at `d` meters from the ridge."""
         return self.ridge * (1.0 - abs(d) / self.short) + ROOF_THICKNESS
 
+    def _overhangs(self, side):
+        """How far the eaves stick out on that long side: 0.02 against a neighbour."""
+        return EAVE if all(self._free(s * self.long, side * (self.short + 0.6)) for s in (-0.8, 0.0, 0.8)) else 0.02
+
     def gable(self):
         """Two roof planes with overhanging eaves, walls up to the ridge at both ends."""
         b, f, t = self.b, self.frame, ROOF_THICKNESS
-        x, y = self.long + GABLE_OVERHANG, self.short + EAVE
-        eave = self._surface(y)
+        ends = {}
+        for end in (-1.0, 1.0):
+            over = GABLE_OVERHANG if self._free(end * (self.long + 0.5), 0.0) else 0.02
+            ends[end] = end * (self.long + (self.reach if end == self.inner else over))
+        x0, x1 = ends[-1.0], ends[1.0]
         for side in (-1.0, 1.0):
-            top = ((-x, 0.0, self.ridge + t), (x, 0.0, self.ridge + t), (x, side * y, eave), (-x, side * y, eave))
+            y = self.short + self._overhangs(side)
+            eave = self._surface(y)
+            top = ((x0, 0.0, self.ridge + t), (x1, 0.0, self.ridge + t), (x1, side * y, eave), (x0, side * y, eave))
             under = tuple((s, d, z - t) for s, d, z in top)
             b.quad(f, top, (0, 0, 1), ROOF)
             b.quad(f, under, (0, 0, -1), STONE)
             b.quad(f, (top[3], top[2], under[2], under[3]), (0, side, 0), TRIM)
             for end, (i, j) in ((-1.0, (0, 3)), (1.0, (1, 2))):
-                b.quad(f, (top[i], top[j], under[j], under[i]), (end, 0, 0), STONE)
+                if end != self.inner:
+                    b.quad(f, (top[i], top[j], under[j], under[i]), (end, 0, 0), STONE)
+            if self.ctx.detail and y > self.short + 0.1:
+                gutter0, gutter1 = (x0 if self.inner >= 0.0 else -self.long + 0.6), (x1 if self.inner <= 0.0 else self.long - 0.6)
+                d0, d1 = sorted((side * y, side * (y + 0.12)))
+                b.box(f, gutter0, gutter1, d0, d1, eave - 0.17, eave - 0.05, TRIM, back=True)
         for end in (-1.0, 1.0):
+            if end == self.inner:
+                continue
             s = end * self.long
             b.quad(f, ((s, -self.short, 0.0), (s, 0.0, 0.0), (s, self.short, 0.0), (s, 0.0, self.ridge)), (end, 0, 0), WALL)
-            if self.ctx.detail and self.ridge > 2.2:
+            if self.ctx.detail and self.ridge > 2.2 and abs(ends[end]) > self.long + 0.1:
                 self._attic_window(end)
         if self.ctx.detail:
-            b.box(f, -x, x, -0.11, 0.11, self.ridge + t - 0.05, self.ridge + t + 0.05, ROOF, back=True)
-            self._gutters(x, y, eave)
-            self._on_the_roof()
+            b.box(f, x0, x1, -0.11, 0.11, self.ridge + t - 0.05, self.ridge + t + 0.05, ROOF, back=True)
+            if not self.inner:
+                self._on_the_roof()
+
+    def spire(self, pitch=2.1):
+        """A steep pyramid with a small ball on its tip."""
+        b, f, over = self.b, self.frame, 0.25
+        x, y, peak = self.long + over, self.short + over, 2.0 * self.short * pitch
+        b.box(f, -x - 0.05, x + 0.05, -y - 0.05, y + 0.05, -0.02, 0.22, STONE, back=True)
+        for side in (-1.0, 1.0):
+            b.quad(f, ((-x, side * y, 0.22), (0.0, side * y, 0.22), (x, side * y, 0.22), (0.0, 0.0, peak)), (0, side, 0.2), ROOF)
+            b.quad(f, ((side * x, -y, 0.22), (side * x, 0.0, 0.22), (side * x, y, 0.22), (0.0, 0.0, peak)), (side, 0, 0.2), ROOF)
+        b.box(f, -0.05, 0.05, -0.05, 0.05, peak - 0.3, peak + 1.4, TRIM, back=True)
+        b.box(f, -0.20, 0.20, -0.20, 0.20, peak + 0.1, peak + 0.5, TRIM, back=True)
+        if self.ctx.detail:
+            for wall, length in zip(self.ctx.walls, self.ctx.lengths):        # the clock, on all four sides
+                middle, z, half = length / 2.0, self.ctx.top - 0.95, min(0.75, length * 0.28)
+                b.box(wall, middle - half, middle + half, 0.0, 0.10, z - half, z + half, STONE)
+                b.box(wall, middle - 0.04, middle + 0.04, 0.10, 0.13, z, z + half * 0.8, TRIM)
+                b.box(wall, middle, middle + half * 0.55, 0.10, 0.13, z - 0.04, z + 0.04, TRIM)
 
     def hip(self):
         """Four roof planes; the ridge is shortened at both ends."""
@@ -679,7 +871,8 @@ class _Roof:
         b.quad(f, ((-x, -y, eave - t), (x, -y, eave - t), (x, y, eave - t), (-x, y, eave - t)), (0, 0, -1), STONE)
         if self.ctx.detail:
             self._gutters(x, y, eave)
-            self._on_the_roof(ridge)
+            if not self.ctx.mass.carries and len(self.ctx.plan.masses) == 1:
+                self._on_the_roof(ridge)
 
     def sawtooth(self, tooth=6.0):
         """A factory roof: slopes with a glazed, vertical north side."""
@@ -726,6 +919,8 @@ class _Roof:
         b.box(f, s - 0.48, s + 0.48, d - 0.36, d + 0.36, high, high + 0.10, STONE, back=True)
         for pot in (-0.18, 0.18):
             b.box(f, s + pot - 0.09, s + pot + 0.09, d - 0.09, d + 0.09, high + 0.10, high + 0.38, PAINT, back=True)
+        if rng.random() < _SMOKING_CHIMNEYS:
+            b.vent(f, s + 0.18, d, high + 0.40, 0.30)
         if self.short < 3.2 or self.ctx.plan.facade.key == "cottage":
             return
         count = min(3, int(2.0 * reach / 4.0))

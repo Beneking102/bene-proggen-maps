@@ -85,3 +85,11 @@ class NodeBuilder:
     def band(self, value, center, half_width):
         """1 where |value - center| < half_width, else 0."""
         return self.math('LESS_THAN', self.math('ABSOLUTE', self.math('SUBTRACT', value, center)), half_width)
+
+
+def drive_by_frame(socket, expression: str):
+    """Animate a socket by the frame number. Expressions this simple run
+    without Blender's permission to execute scripts."""
+    driver = socket.driver_add("default_value").driver
+    driver.type = 'SCRIPTED'
+    driver.expression = expression

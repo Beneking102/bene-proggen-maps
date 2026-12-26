@@ -1,5 +1,29 @@
 # Optimization
 
+## v0.18.0 profile (headless Blender 5.2, seed 7, Generate All)
+
+| Preset | v0.17 first / again | v0.18 first / again | vertices |
+|---|---|---|---|
+| Metropole | 9.4 s / 4.2 s | **6.2 s** / 4.5 s | 2.85 M -> 3.23 M |
+| Kleinstadt | 7.3 s / 2.2 s | **3.2 s / 1.7 s** | 0.93 M -> 0.70 M |
+
+Single first runs, "again" is the middle of three. The cities differ: v0.18
+plans other streets and buildings for the same seed.
+
+- **Textures** are computed in background threads from the moment Generate
+  All starts, while the terrain and the plan are made. They are packed as PNG
+  bytes the add-on writes itself, which Blender takes without converting.
+- **Buildings:** `facade.Builder` collects boxes, quads and rings and turns
+  them into arrays in one step per building (Metropole: 3.1 s -> 2.0 s).
+- **Planning:** river crossings and nearest streets as numpy; box tests first
+  in parks (Metropole: 0.67 s -> 0.48 s with the same plans).
+- **Traffic:** looking for cars that would touch takes 0.08 s in a Metropole
+  (367 cars, four minutes in steps of 0.2 s).
+- **Playback** with moving cars, smoke and birds: about 15 ms per frame for
+  the Metropole and 7 ms for the Kleinstadt, without drawing.
+- **FBX:** each car is written with its own clip only. All clips for all
+  objects took minutes; a Metropole now takes 18 s.
+
 ## v0.17.0 profile (headless Blender 5.2, seed 7, Generate All)
 
 | Preset | v0.16 first / again | v0.17 first / again | vertices |

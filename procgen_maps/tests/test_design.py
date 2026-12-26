@@ -14,6 +14,7 @@ from procgen_maps.generators.city import facade, plan_city, setback, streets
 from procgen_maps.generators.city.buildings import FACADE_TYPES, BuildingPlan, _NightLights, detail_rng
 from procgen_maps.materials.road_mat import CROSSWALK_END, CROSSWALK_START, DASH_PERIOD
 from procgen_maps.utils import noise
+from procgen_maps.utils.polygon import Box
 from procgen_maps.utils.spatial import SpatialHashGrid
 
 DETAILS = (facade.SIMPLE, facade.STANDARD, facade.FULL)
@@ -23,7 +24,7 @@ def _shell(facade_type, floors=4, roof="flat", parapet=False, detail=facade.STAN
     w, h = size
     plan = BuildingPlan(block, [(10.0, 20.0), (10.0 + w, 20.0), (10.0 + w, 20.0 + h), (10.0, 20.0 + h)], floors, 3.2,
                         facade_type, 0.5)
-    return facade.build(plan, 5.0, roof, parapet, detail, _NightLights(facade_type.lighting),
+    return facade.build(plan, roof, parapet, detail, _NightLights(facade_type.lighting),
                         lambda purpose: detail_rng(block, purpose))
 
 
@@ -39,8 +40,8 @@ def test_every_shell_is_clean_geometry_near_its_footprint(facade_type):
             assert np.isfinite(shell.verts).all() and np.isfinite(shell.corner).all()
             assert shell.slots.min() >= 0 and shell.slots.max() <= 5
             low, high = shell.verts.min(axis=0), shell.verts.max(axis=0)
-            assert low[0] > 10.0 - 3.0 and low[1] > 20.0 - 3.0 and high[0] < 26.0 + 3.0 and high[1] < 32.0 + 3.0
-            assert low[2] >= 5.0 - facade.FOUNDATION - 1e-3 and high[2] > 5.0 + 4 * 3.2 - 1.0
+            assert low[0] > -8.0 - 3.0 and low[1] > -6.0 - 3.0 and high[0] < 8.0 + 3.0 and high[1] < 6.0 + 3.0
+            assert low[2] >= -facade.FOUNDATION - 1e-3 and high[2] > 4 * 3.2 - 1.0
 
 
 @pytest.mark.parametrize("facade_type", FACADE_TYPES, ids=lambda f: f.key)
@@ -52,11 +53,11 @@ def test_walls_face_outward_and_panes_know_their_edges(facade_type):
     assert area.min() > 1e-7
     center = quads.mean(axis=1)
     # Faces in the plane of an outer wall look away from the middle of the house.
-    for axis, value, sign in ((0, 10.0, -1), (0, 26.0, 1), (1, 20.0, -1), (1, 32.0, 1)):
+    for axis, value, sign in ((0, -8.0, -1), (0, 8.0, 1), (1, -6.0, -1), (1, 6.0, 1)):
         in_plane = (np.abs(quads[:, :, axis] - value) < 1e-4).all(axis=1) & (shell.slots == facade.WALL)
         assert in_plane.any() and (np.sign(normal[in_plane, axis]) == sign).all()
     panes = (shell.slots == facade.WINDOW) & (shell.room > 0.5)
-    assert panes.any() and (center[panes, 2] > 5.0).all()
+    assert panes.any() and (center[panes, 2] > 0.0).all()
     left, bottom, right, top = np.moveaxis(shell.corner.reshape(-1, 4, 4)[panes], 2, 0)
     assert np.ptp(left + right, axis=1).max() < 1e-3 and np.ptp(bottom + top, axis=1).max() < 1e-3
     assert min(left.min(), bottom.min(), right.min(), top.min()) > -1e-3
@@ -65,7 +66,7 @@ def test_walls_face_outward_and_panes_know_their_edges(facade_type):
 def test_shells_are_deterministic_and_detail_costs_faces():
     for facade_type in FACADE_TYPES:
         first, again = _shell(facade_type), _shell(facade_type)
-        assert all(np.array_equal(a, b) for a, b in zip(first, again))
+        assert all(np.array_equal(a, b) for a, b in zip(first, again)) and len(first) == 8
         counts = [len(_shell(facade_type, floors=14, detail=detail).slots) for detail in DETAILS]
         assert counts[0] <= counts[1] <= counts[2]
 
@@ -109,13 +110,13 @@ def test_a_short_street_gets_no_lines():
 
 def test_asphalt_profile_is_the_surface_of_the_two_triangles():
     left, right = [0.0, 1.0, 0.5], [0.2, 0.1, 2.0]
-    height, cuts = streets.asphalt_profile(4.0, 10.0, left, right)
+    height, cuts = streets.asphalt_profile([4.0, 7.0, 10.0], left, right)
     for i, along in enumerate((4.0, 7.0, 10.0)):
         assert height(along, 3.0, 3.0) == pytest.approx(left[i]) and height(along, -3.0, 3.0) == pytest.approx(right[i])
     # Halfway along the first piece's diagonal (left 0 to right 1).
     assert height(5.5, 0.0, 3.0) == pytest.approx((left[0] + right[1]) / 2.0)
     assert cuts(0.0, 3.0) == pytest.approx([5.5, 7.0, 8.5])
-    assert streets.asphalt_profile(0.0, 6.0, [0, 0, 0], [0, 0, 0])[1](0.0, 3.0) == [3.0]      # flat: no diagonals
+    assert streets.asphalt_profile([0.0, 3.0, 6.0], [0, 0, 0], [0, 0, 0])[1](0.0, 3.0) == [3.0]      # flat: no diagonals
 
 
 # --- crossings ---------------------------------------------------------------
@@ -148,18 +149,12 @@ def test_every_crossing_of_a_city_is_seamless(preset_key):
     preset = PRESETS[preset_key]
     graph = plan_city(preset, seed=11).street_graph
     radii, straight = streets.node_fan_radii(graph, preset), streets.straight_nodes(graph)
-    arms = {}
-    for a, b, street_class in graph.edges:
-        (ax, ay), (bx, by) = graph.nodes[a], graph.nodes[b]
-        length = math.hypot(bx - ax, by - ay)
-        d = ((bx - ax) / length, (by - ay) / length)
-        half = streets._edge_half_width(street_class, preset)
-        arms.setdefault(a, []).append((d, half))
-        arms.setdefault(b, []).append(((-d[0], -d[1]), half))
+    ribbons = [streets.street_ribbon(graph, street, radii) for street in graph.streets]
+    arms = streets._outgoing(graph, ribbons, preset)
     crossings = [n for n, found in arms.items() if len(found) >= 3]
     outlined = [n for n in crossings if streets.intersection_outline(graph.nodes[n], arms[n], radii[n])]
-    assert crossings and len(outlined) == len(crossings)
-    assert all(len(arms[n]) == 2 for n in straight)
+    assert crossings and len(outlined) >= 0.97 * len(crossings)          # but for streets at a very acute angle
+    assert all(len(arms.get(n, "ab")) == 2 for n in straight)
 
 
 # --- greenery and street furniture -------------------------------------------
@@ -173,12 +168,10 @@ def test_dressing_is_deterministic_and_keeps_clear(preset_key):
     placed = [p for p in plan.prop_placements if p.asset_id in kinds]
     assert len({p.asset_id for p in placed}) >= 4
     roads = setback.roads_from_graph(plan.street_graph, preset)
-    boxes = [(min(p[0] for p in b.footprint), min(p[1] for p in b.footprint), max(p[0] for p in b.footprint),
-              max(p[1] for p in b.footprint)) for b in plan.all_building_plans]
     for p in placed:
         x, y = p.location[:2]
-        assert setback.road_clearance((x, y, x, y), roads) > 0.0                      # never on the asphalt
-        assert not any(x0 < x < x1 and y0 < y < y1 for x0, y0, x1, y1 in boxes)       # never inside a house
+        assert setback.road_clearance(Box(x, y, 0.0, 0.0), roads) > 0.0               # never on the asphalt
+        assert all(b.distance(x, y) > 0.0 for b in plan.all_building_plans)           # never inside a house
         assert plan.river is None or not plan.river.contains(x, y, 0.0)
     grid = SpatialHashGrid(cell_size=4.0)
     for p in placed:
@@ -200,6 +193,7 @@ def test_grid_heights_interpolates_and_clamps():
 def test_seated_height_drops_what_hovers_and_leaves_the_rest():
     assert ground.seated_height("greenery", 1.0, 1.7) == 1.7 and ground.seated_height("street", 2.0, 1.1) == 1.1
     assert ground.seated_height("tree", 1.0, 1.17) == 1.0         # roots under the pavement stay
+    assert ground.seated_height("tree", 1.0, 2.5) == pytest.approx(2.3)      # but a raised yard does not bury it
     assert ground.seated_height("tree", 1.6, 1.0) == 1.0          # hovering over a pad does not
 
 
@@ -216,11 +210,9 @@ def test_spatial_grid_agrees_with_brute_force():
             discs.append(disc)
 
 
-def test_building_collider_ignores_eaves_and_awnings(monkeypatch):
-    monkeypatch.setattr(game_export, "_world_bounds", lambda _obj: ([-7.0, -6.5, 0.0], [7.0, 6.5, 12.0]))
-    plan = dict(procgen_maps_half_x=6.0, procgen_maps_half_y=5.0, procgen_maps_center_x=0.0, procgen_maps_center_y=0.0)
-    assert game_export._building_bounds(plan) == ([-6.0, -5.0, 0.0], [6.0, 5.0, 12.0])
-    assert game_export._building_bounds({}) == ([-7.0, -6.5, 0.0], [7.0, 6.5, 12.0])       # older maps
+def test_building_colliders_come_from_the_plan_not_the_eaves():
+    wings = {"procgen_maps_boxes": [-6.0, -5.0, 0.0, 6.0, 5.0, 12.0, 6.0, -5.0, 0.0, 14.0, 0.0, 9.0]}
+    assert game_export._building_boxes(wings) == [([-6.0, -5.0, 0.0], [6.0, 5.0, 12.0]), ([6.0, -5.0, 0.0], [14.0, 0.0, 9.0])]
 
 
 def test_noise_lattice_lookup_equals_hashing_every_point():

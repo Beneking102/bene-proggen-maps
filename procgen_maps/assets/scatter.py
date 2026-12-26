@@ -101,6 +101,18 @@ class _Tree:
         node.inputs["Seed"].default_value = seed
         return next(s for s in node.outputs if s.enabled)
 
+    def camera_place(self):
+        """(position, viewing direction) of the scene camera."""
+        info = self.new("GeometryNodeObjectInfo", transform_space='RELATIVE')
+        try:
+            self.plug(self.new("GeometryNodeInputActiveCamera").outputs[0], info.inputs["Object"])
+        except RuntimeError:
+            pass   # Blender before 4.3 has no Active Camera node
+        turn = self.new("FunctionNodeRotateVector")
+        turn.inputs["Vector"].default_value = (0.0, 0.0, -1.0)
+        self.plug(info.outputs["Rotation"], turn.inputs["Rotation"])
+        return info.outputs["Location"], turn.outputs[0]
+
     def camera_distance(self, flat=False):
         """Distance of a point to the scene camera (horizontal if `flat`).
         Without a camera the map's center stands in for it."""
@@ -150,13 +162,13 @@ def _prop_scatter_group():
     if existing is not None:
         return existing
     t = _Tree(PROP_SCATTER_NAME, (("Detailed", 'NodeSocketCollection', None), ("Simple", 'NodeSocketCollection', None),
-                                  ("Detail Distance", 'NodeSocketFloat', DEFAULT_LOD_DISTANCE)))
+                                  ("Detail Distance", 'NodeSocketFloat', DEFAULT_LOD_DISTANCE), ("Wind", 'NodeSocketFloat', 1.0)))
     points = t.new("GeometryNodeMeshToPoints")
     t.plug(t.source["Geometry"], points.inputs["Mesh"])
     asset = t.attribute("scatter_asset", 'INT')
     scale = t.attribute("scatter_scale")
     frame = t.new("GeometryNodeInputSceneTime").outputs["Frame"]
-    is_tree = t.attribute("scatter_sway")
+    is_tree = t.math('MULTIPLY', t.attribute("scatter_sway"), t.source["Wind"])
 
     def sway(seed):
         phase = t.math('ADD', t.math('MULTIPLY', frame, t.random(*_SWAY_FREQUENCY, seed)), t.random(0.0, math.tau, seed + 1))
@@ -329,12 +341,32 @@ def scatter_objects(kind=None):
             and (kind is None or obj[SCATTER_PROPERTY] == kind)]
 
 
-def retune(cover_visible=True, density=None, distance=None, lod_distance=None):
+def set_season(bare: bool):
+    """Swap all trees, instanced or not, for leafless ones (or back)."""
+    import bpy
+
+    from . import factory, library
+
+    factory.set_bare_trees(bare)
+    for asset in library.ASSET_DEFS.values():
+        for detail in ("high", "medium", "low") if asset.category == "tree" else ():
+            for suffix in ("", "_bare"):
+                old = bpy.data.meshes.get(factory.mesh_name(asset.asset_id, detail) + suffix)
+                mesh = factory.get_or_build_mesh(asset.asset_id, detail) if old is not None else None
+                if mesh is not old:
+                    old.user_remap(mesh)
+                    bpy.data.meshes.remove(old)
+    leaves = bpy.data.materials.get("ProcgenMaps_Prop_tree_canopy")
+    if leaves is not None and leaves.users == 0:
+        bpy.data.materials.remove(leaves)
+
+
+def retune(cover_visible=True, density=None, distance=None, lod_distance=None, wind=None):
     """Apply the Graphics panel's instancing settings to existing scatter objects."""
     for obj in scatter_objects():
         if obj[SCATTER_PROPERTY] == "props":
-            if lod_distance is not None:
-                _set_modifier(obj, _prop_scatter_group(), {"Detail Distance": float(lod_distance)})
+            values = {"Detail Distance": lod_distance, "Wind": wind}
+            _set_modifier(obj, _prop_scatter_group(), {k: float(v) for k, v in values.items() if v is not None})
             continue
         obj.hide_viewport = obj.hide_render = not cover_visible
         values = {"Density": density, "Distance": distance}

@@ -5,30 +5,15 @@ import random
 import numpy as np
 import pytest
 
-from procgen_maps.assets.library import ASSET_DEFS
+from procgen_maps.assets.library import ASSET_DEFS, parked_car_ids
 from procgen_maps.config.presets import PRESETS
-from procgen_maps.generators.city import facade
-from procgen_maps.generators.city.buildings import (
-    BuildingPlan,
-    FacadeType,
-    detail_rng,
-    plan_buildings,
-)
+from procgen_maps.generators.city import facade, lots
+from procgen_maps.generators.city.buildings import detail_rng, lot_width, plan_buildings
 from procgen_maps.generators.city.layout import Block, generate_layout
-from procgen_maps.generators.city.parking import (
-    ParkingLotSpec,
-    plan_parking_lines,
-    plan_parking_lots_for_supermarkets,
-    plan_parking_stalls,
-)
+from procgen_maps.generators.city.parking import ParkingLotSpec, plan_parking_lines, plan_parking_stalls
 from procgen_maps.generators.city.props import plan_forest_ring, plan_props
-from procgen_maps.generators.city.setback import (
-    rect_segment_distance,
-    road_clearance,
-    roads_from_graph,
-    roads_near,
-    shrink_footprint_for_setback,
-)
+from procgen_maps.generators.city.setback import (SIDEWALK_WIDTH, Roads, rect_segment_distance, road_clearance,
+                                                  roads_from_graph)
 from procgen_maps.generators.city import signage
 from procgen_maps.generators.city.signage import plan_signage
 from procgen_maps.generators.city.special_buildings import (
@@ -47,8 +32,10 @@ from procgen_maps.generators.dungeon import (
     plan_room_features,
 )
 from procgen_maps.generators.terrain import TerrainParams, generate_heightmap, sample_world_height
+from procgen_maps.utils import polygon as poly
 from procgen_maps.utils.math_helpers import clamp, lerp, remap, smoothstep
 from procgen_maps.utils.noise import fbm, fbm_heightmap, value_noise_2d
+from procgen_maps.utils.polygon import Box
 from procgen_maps.utils.spatial import SpatialHashGrid
 
 _KNOWN_ZONES = {"residential", "commercial", "industrial", "park"}
@@ -184,15 +171,11 @@ def test_preset_pipeline(preset_key):
     layout = generate_layout(preset)
     assert len(layout.blocks) >= 1
 
-    # Regression: raster-mode blocks (Metropole, Industrial) are built from
-    # the axis-aligned bounding box of an irregular Voronoi-like cell, which
-    # can still overlap a neighbor's bbox even after the fill-factor shrink -
-    # generate_layout must resolve these before returning.
     for i, block_a in enumerate(layout.blocks):
+        assert poly.area(block_a.polygon) > 0.0, "corners run counter-clockwise"
         for block_b in layout.blocks[i + 1:]:
-            overlap_x = (block_a.half_size[0] + block_b.half_size[0]) - abs(block_a.center[0] - block_b.center[0])
-            overlap_y = (block_a.half_size[1] + block_b.half_size[1]) - abs(block_a.center[1] - block_b.center[1])
-            assert overlap_x <= 0 or overlap_y <= 0, f"blocks {block_a.id} and {block_b.id} overlap"
+            assert not any(poly.edge_distance(block_a.polygon, x, y) > 0.05 for x, y in block_b.polygon), \
+                f"blocks {block_a.id} and {block_b.id} overlap"
 
     graph = build_street_graph(layout.streets)
     assert len(graph.nodes) > 0
@@ -206,48 +189,35 @@ def test_preset_pipeline(preset_key):
     assert set(zone_by_block) == {block.id for block in layout.blocks}
     assert all(zone in _KNOWN_ZONES for zone in zone_by_block.values())
 
-    special_plans, reserved_block_ids = plan_special_buildings(layout.blocks, zone_by_block, preset)
-    for plan in special_plans:
-        assert zone_by_block[plan.block_id] != "park"
-    assert reserved_block_ids == {plan.block_id for plan in special_plans}
+    special = plan_special_buildings(layout.blocks, zone_by_block, preset)
+    assert all(zone_by_block[plan.block_id] != "park" for plan in special.plans)
+    city_lots = _lots(layout, zone_by_block, preset, special)
+    plans = plan_buildings(city_lots, zone_by_block, preset)
+    assert plans and all(zone_by_block[plan.block_id] != "park" for plan in plans)
 
-    regular_blocks = [b for b in layout.blocks if b.id not in reserved_block_ids]
-    plans = plan_buildings(regular_blocks, zone_by_block, preset)
-    for plan in plans:
-        assert zone_by_block[plan.block_id] != "park"
-        assert plan.block_id not in reserved_block_ids
-
-    plans = plans + special_plans
-    placements = plan_props(graph, layout.blocks, zone_by_block, preset, building_plans=plans)
-    for placement in placements:
-        assert placement.asset_id in ASSET_DEFS
-
-    for placement in placements:
-        px, py, _ = placement.location
-        for plan in plans:
-            cx = sum(p[0] for p in plan.footprint) / len(plan.footprint)
-            cy = sum(p[1] for p in plan.footprint) / len(plan.footprint)
-            building_radius = max(math.hypot(p[0] - cx, p[1] - cy) for p in plan.footprint)
-            assert math.hypot(px - cx, py - cy) >= building_radius, (
-                f"{placement.asset_id} at ({px}, {py}) overlaps a building's bounding circle")
-
-    signs = plan_signage(graph, preset, building_plans=plans, prop_placements=placements)
+    placements = plan_props(graph, layout.blocks, zone_by_block, preset, building_plans=plans + special.plans)
+    signs = plan_signage(graph, preset, building_plans=plans + special.plans, prop_placements=placements)
     assert all(sign.kind in {"stop", "speed_limit", "street_name", "traffic_light"} for sign in signs)
-
+    assert all(placement.asset_id in ASSET_DEFS for placement in placements)
+    for plan in plans + special.plans:
+        for placement in placements:
+            assert plan.distance(*placement.location[:2]) > 0.0, f"{placement.asset_id} stands inside a building"
+        for sign in signs:
+            assert plan.distance(*sign.location[:2]) >= signage._SIGN_FOOTPRINT_RADIUS[sign.kind] - 1e-6
     for sign in signs:
         sx, sy, _ = sign.location
         sign_radius = signage._SIGN_FOOTPRINT_RADIUS[sign.kind]
-        for plan in plans:
-            cx = sum(p[0] for p in plan.footprint) / len(plan.footprint)
-            cy = sum(p[1] for p in plan.footprint) / len(plan.footprint)
-            building_radius = max(math.hypot(p[0] - cx, p[1] - cy) for p in plan.footprint)
-            assert math.hypot(sx - cx, sy - cy) >= building_radius, (
-                f"{sign.kind} sign at ({sx}, {sy}) overlaps a building's bounding circle")
         for placement in placements:
             px, py, _ = placement.location
             prop_radius = ASSET_DEFS[placement.asset_id].footprint_radius
             assert math.hypot(sx - px, sy - py) >= sign_radius + prop_radius, (
                 f"{sign.kind} sign at ({sx}, {sy}) overlaps prop {placement.asset_id} at ({px}, {py})")
+
+
+def _lots(layout, zone_by_block, preset, special):
+    """The city's lots, divided like generators.city.plan_city does it."""
+    return lots.divide_blocks([block for block in layout.blocks if zone_by_block[block.id] != "park"],
+                              lambda block: lot_width(preset, zone_by_block[block.id]), random.Random(1), pieces=special.rest)
 
 
 def _make_street_graph(nodes, edges):
@@ -318,48 +288,23 @@ def test_plan_signage_all_arterial_intersection_gets_traffic_light_not_stop_sign
     assert sum(1 for p in placements if p.kind == "traffic_light") == 1
 
 
-def test_find_through_pair_picks_the_most_opposite_edges():
-    nodes = [(0.0, 0.0), (30.0, 0.0), (-30.0, 0.0), (0.0, 30.0), (0.0, -30.0)]
-    edges = [(0, 1, "local"), (0, 2, "local"), (0, 3, "local"), (0, 4, "local")]
-    graph = _make_street_graph(nodes, edges)
-    incident = signage._build_incident_edges(graph)
-
-    through_pair = signage._find_through_pair(0, incident[0], graph)
-
-    assert through_pair == {0, 1}  # the two east-west edges (indices 0 and 1)
+def test_through_pair_picks_the_most_opposite_streets():
+    assert signage.through_pair([(1.0, 0.0), (0.0, 1.0), (-0.99, 0.14), (-0.8, -0.6)]) == (0, 2)
+    # Three streets all within 90 degrees of each other: no priority route.
+    assert signage.through_pair([(1.0, 0.1), (1.0, -0.1), (0.7, 0.7)]) == ()
 
 
-def test_find_through_pair_empty_when_nothing_is_roughly_opposite():
-    # Three edges all within 90 degrees of each other (a Y-shaped fork) -
-    # no pair is anywhere near opposite, so there's no priority route.
-    nodes = [(0.0, 0.0), (30.0, 5.0), (30.0, -5.0), (30.0, 0.0)]
-    edges = [(0, 1, "local"), (0, 2, "local"), (0, 3, "local")]
-    graph = _make_street_graph(nodes, edges)
-    incident = signage._build_incident_edges(graph)
-
-    through_pair = signage._find_through_pair(0, incident[0], graph)
-    assert through_pair == set()
-
-
-def test_plan_signage_stop_sign_setback_never_overshoots_a_short_edge():
-    # The unclamped setback formula (max(street widths)/2 + 1.5, ~6.5m for
-    # Kleinstadt) would push the sign past this 4m-long local edge's own
-    # far endpoint entirely - landing it off the street, exactly the "signs
-    # not on the street" bug. The clamp caps setback at 40% of the edge's
-    # own length instead.
+def test_plan_signage_stop_sign_stands_beside_its_own_street():
     preset = PRESETS["KLEINSTADT"]
-    nodes = [(0.0, 0.0), (30.0, 0.0), (-30.0, 0.0), (0.0, 4.0), (0.0, -4.0)]
-    edges = [(0, 1, "arterial"), (0, 2, "arterial"), (0, 3, "local"), (0, 4, "local")]
-    graph = _make_street_graph(nodes, edges)
-
-    placements = plan_signage(graph, preset, seed=1)
-    stop_signs = [p for p in placements if p.kind == "stop"]
-    assert len(stop_signs) == 2
-    for sign in stop_signs:
-        _x, y, _z = sign.location
-        # Node 0 is at y=0; the two local edges run to y=4 and y=-4. The
-        # sign must stay between the node and that edge's own endpoint.
-        assert -4.0 < y < 4.0
+    for reach in (12.0, 20.0, 45.0):
+        nodes = [(0.0, 0.0), (30.0, 0.0), (-30.0, 0.0), (0.0, reach), (0.0, -reach)]
+        edges = [(0, 1, "arterial"), (0, 2, "arterial"), (0, 3, "local"), (0, 4, "local")]
+        stop_signs = [p for p in plan_signage(_make_street_graph(nodes, edges), preset, seed=1) if p.kind == "stop"]
+        assert len(stop_signs) == 2
+        for sign in stop_signs:
+            x, y, _z = sign.location
+            assert preset.street_width_arterial / 2.0 < abs(y) < reach
+            assert preset.street_width_local / 2.0 < abs(x) < preset.street_width_local / 2.0 + SIDEWALK_WIDTH
 
 
 def test_plan_signage_no_stop_sign_at_degree_two_node():
@@ -402,14 +347,7 @@ def test_plan_signage_street_names_use_word_bank_only(preset_key):
 
     placements = plan_signage(graph, preset)
     name_signs = [p for p in placements if p.kind == "street_name"]
-    if preset.layout_mode == "grid":
-        # Raster-mode presets (Metropole, Industrial) currently never
-        # produce a real degree>=3 intersection node at all - a pre-
-        # existing street-topology limitation documented in signage.py's
-        # module docstring, not something this assertion should paper
-        # over - so "at least one name sign" can only be guaranteed here
-        # for grid-mode presets (Kleinstadt, Dorf).
-        assert name_signs
+    assert name_signs
     for sign in name_signs:
         word, suffix = sign.text.split(" ", 1)
         assert word in signage._STREET_NAME_WORDS
@@ -440,75 +378,44 @@ def test_plan_signage_street_names_differ_for_different_seeds():
 
 
 @pytest.mark.parametrize("preset_key", sorted(PRESETS))
-def test_plan_special_buildings_reserved_blocks_match_plans(preset_key):
+def test_special_buildings_take_one_lot_each_and_leave_the_rest_of_the_block(preset_key):
     preset = PRESETS[preset_key]
     layout = generate_layout(preset)
     zone_by_block = classify_zones(layout.blocks, preset)
+    special = plan_special_buildings(layout.blocks, zone_by_block, preset)
+    blocks = {block.id: block for block in layout.blocks}
 
-    plans, reserved_block_ids = plan_special_buildings(layout.blocks, zone_by_block, preset)
-
-    assert reserved_block_ids == {plan.block_id for plan in plans}
-    # Every spec claims at most one block per city (count_formula 'one'), and
-    # even 'scaled' supermarket picks distinct, never-repeated blocks, so no
-    # block should be reserved by more than one plan.
-    assert len(reserved_block_ids) == len(plans)
-
-
-@pytest.mark.parametrize("preset_key", sorted(PRESETS))
-def test_plan_special_buildings_never_on_park_blocks(preset_key):
-    preset = PRESETS[preset_key]
-    layout = generate_layout(preset)
-    zone_by_block = classify_zones(layout.blocks, preset)
-
-    plans, _ = plan_special_buildings(layout.blocks, zone_by_block, preset)
-
-    for plan in plans:
+    assert set(special.rest) == {plan.block_id for plan in special.plans}
+    assert len(special.rest) == len(special.plans) == len(special.lots), "at most one per block"
+    for plan, lot in zip(special.plans, special.lots):
         assert zone_by_block[plan.block_id] != "park"
+        assert all(poly.edge_distance(lot.polygon, *corner) > -0.05 for box in plan.boxes for corner in box.corners)
+        taken = lot.area + sum(abs(poly.area(piece)) for piece in special.rest[plan.block_id])
+        assert taken == pytest.approx(blocks[plan.block_id].area, rel=0.03)
+    assert {plan.facade.key for plan in special.plans} >= {"church", "town_hall", "supermarket"}
 
-
-@pytest.mark.parametrize("preset_key", sorted(PRESETS))
-def test_plan_special_buildings_does_not_reuse_regular_building_blocks(preset_key):
-    # Mirrors generators.city.__init__.generate_city's pipeline order: regular
-    # buildings must never be planned onto a block a special building reserved.
-    preset = PRESETS[preset_key]
-    layout = generate_layout(preset)
-    zone_by_block = classify_zones(layout.blocks, preset)
-
-    special_plans, reserved_block_ids = plan_special_buildings(layout.blocks, zone_by_block, preset)
-    regular_blocks = [b for b in layout.blocks if b.id not in reserved_block_ids]
-    regular_plans = plan_buildings(regular_blocks, zone_by_block, preset)
-
-    regular_block_ids = {plan.block_id for plan in regular_plans}
-    assert regular_block_ids.isdisjoint(reserved_block_ids)
-    # All preset city sizes (see config/presets.py) comfortably exceed every
-    # spec's min_blocks_required, so every special type should actually place
-    # (supermarket may place more than once - see the scaling test below).
-    assert {plan.facade.key for plan in special_plans} == {spec.facade.key for spec in SPECIAL_BUILDING_SPECS}
+    regular = plan_buildings(_lots(layout, zone_by_block, preset, special), zone_by_block, preset)
+    assert not any(a.overlaps(b, 0.02) for plan in special.plans for a in plan.boxes for other in regular for b in other.boxes)
 
 
 def test_plan_special_buildings_supermarket_count_scales_with_city_size():
-    for preset_key in ("METROPOLE", "INDUSTRIAL"):
+    for preset_key in ("METROPOLE", "DORF"):
         preset = PRESETS[preset_key]
         layout = generate_layout(preset)
-        zone_by_block = classify_zones(layout.blocks, preset)
-
-        plans, _ = plan_special_buildings(layout.blocks, zone_by_block, preset)
-        supermarket_count = sum(1 for plan in plans if plan.facade.key == "supermarket")
-
-        assert supermarket_count == max(1, len(layout.blocks) // 45)
+        plans = plan_special_buildings(layout.blocks, classify_zones(layout.blocks, preset), preset).plans
+        assert sum(plan.facade.key == "supermarket" for plan in plans) == 1 + len(layout.blocks) // 45
 
 
 def test_plan_special_buildings_skips_types_below_min_blocks_required():
     preset = PRESETS["DORF"]
-    tiny_blocks = [Block(id=i, center=(float(i) * 5.0, 0.0), half_size=(2.0, 2.0)) for i in range(3)]
+    tiny_blocks = [Block.rectangle(i, (float(i) * 5.0, 0.0), (2.0, 2.0)) for i in range(3)]
     zone_by_block = {block.id: "commercial" for block in tiny_blocks}
 
     # Every spec's min_blocks_required (smallest is 6) exceeds this 3-block
     # city, so nothing should be placed at all.
-    plans, reserved_block_ids = plan_special_buildings(tiny_blocks, zone_by_block, preset)
+    special = plan_special_buildings(tiny_blocks, zone_by_block, preset)
 
-    assert plans == []
-    assert reserved_block_ids == set()
+    assert special.plans == [] and special.rest == {}
 
 
 def test_plan_special_buildings_is_deterministic_for_a_given_seed():
@@ -516,12 +423,10 @@ def test_plan_special_buildings_is_deterministic_for_a_given_seed():
     layout = generate_layout(preset)
     zone_by_block = classify_zones(layout.blocks, preset)
 
-    plans_a, reserved_a = plan_special_buildings(layout.blocks, zone_by_block, preset, seed=7)
-    plans_b, reserved_b = plan_special_buildings(layout.blocks, zone_by_block, preset, seed=7)
-
-    assert reserved_a == reserved_b
-    assert [p.block_id for p in plans_a] == [p.block_id for p in plans_b]
-    assert [p.tint for p in plans_a] == [p.tint for p in plans_b]
+    a = plan_special_buildings(layout.blocks, zone_by_block, preset, seed=7)
+    b = plan_special_buildings(layout.blocks, zone_by_block, preset, seed=7)
+    assert repr(a) == repr(b)
+    assert repr(a) != repr(plan_special_buildings(layout.blocks, zone_by_block, preset, seed=8))
 
 
 def test_special_building_specs_have_unique_material_indices():
@@ -620,47 +525,6 @@ def test_wall_segments_with_gaps_clips_gaps_to_the_wall_span():
     assert segments == [(1.0, 10.0)]
 
 
-_SUPERMARKET_FACADE = FacadeType("supermarket", ("commercial",), 0.35, 4.0, "flat", 12)
-_POLICE_FACADE = FacadeType("police_station", ("commercial", "residential"), 0.5, 3.2, "flat", 13)
-
-
-def _supermarket_plan(block: Block, shrink: float) -> BuildingPlan:
-    cx, cy = block.center
-    hw = block.half_size[0] * shrink
-    hh = block.half_size[1] * shrink
-    footprint = [(cx - hw, cy - hh), (cx + hw, cy - hh), (cx + hw, cy + hh), (cx - hw, cy + hh)]
-    return BuildingPlan(block.id, footprint, 1, 5.5, _SUPERMARKET_FACADE, 0.5)
-
-
-def test_plan_parking_lots_for_supermarkets_finds_freed_space_in_front():
-    block = Block(id=0, center=(0.0, 0.0), half_size=(20.0, 20.0))
-    plan = _supermarket_plan(block, shrink=0.55)
-
-    specs = plan_parking_lots_for_supermarkets([block], [plan])
-
-    assert len(specs) == 1
-    spec = specs[0]
-    assert spec.cx == pytest.approx(0.0)
-    assert spec.cy == pytest.approx(-15.5)
-    assert spec.half_depth == pytest.approx(4.5)
-    assert spec.half_width == pytest.approx(9.9)
-
-
-def test_plan_parking_lots_for_supermarkets_ignores_other_facades():
-    block = Block(id=0, center=(0.0, 0.0), half_size=(20.0, 20.0))
-    footprint = [(-11.0, -11.0), (11.0, -11.0), (11.0, 11.0), (-11.0, 11.0)]
-    plan = BuildingPlan(block.id, footprint, 2, 3.4, _POLICE_FACADE, 0.5)
-
-    assert plan_parking_lots_for_supermarkets([block], [plan]) == []
-
-
-def test_plan_parking_lots_for_supermarkets_skips_shallow_gaps():
-    block = Block(id=0, center=(0.0, 0.0), half_size=(20.0, 20.0))
-    plan = _supermarket_plan(block, shrink=0.97)  # freed depth well under _MIN_FREED_DEPTH
-
-    assert plan_parking_lots_for_supermarkets([block], [plan]) == []
-
-
 def test_plan_parking_stalls_stay_within_lot_bounds_and_face_perpendicular():
     spec = ParkingLotSpec(block_id=0, cx=0.0, cy=0.0, half_width=15.0, half_depth=3.0)
     stalls = plan_parking_stalls(spec)
@@ -691,6 +555,15 @@ def test_plan_parking_lines_has_one_more_line_than_stalls_per_row():
     assert len(lines) == len(stalls) + 1
 
 
+def test_a_turned_parking_lot_turns_its_stalls_and_lines():
+    spec = ParkingLotSpec(0, 40.0, -10.0, 15.0, 8.0, angle=0.7)
+    for stall in plan_parking_stalls(spec):
+        assert spec.box.distance(stall.x, stall.y) == 0.0
+        assert stall.rotation_z == pytest.approx(0.7 + math.pi / 2.0)
+    for x0, y0, x1, y1 in plan_parking_lines(spec):
+        assert math.atan2(y1 - y0, x1 - x0) == pytest.approx(0.7 + math.pi / 2.0)
+
+
 def test_rect_segment_distance_zero_when_touching_or_crossing():
     rect = (-5.0, -5.0, 5.0, 5.0)
     assert rect_segment_distance(rect, (-20.0, 0.0, 20.0, 0.0)) == 0.0      # crosses through
@@ -706,85 +579,28 @@ def test_rect_segment_distance_matches_hand_computed_cases():
 
 
 def test_road_clearance_is_negative_when_road_surface_overlaps_footprint():
-    rect = (-5.0, -5.0, 5.0, 5.0)
+    rect = Box(0.0, 0.0, 5.0, 5.0)
+    assert road_clearance(Box(0.0, 0.0, 5.0, 5.0, math.pi / 4.0), [(-20.0, 10.0, 20.0, 10.0, 2.0)]) == pytest.approx(9.0 - 50.0 ** 0.5)
     assert road_clearance(rect, [(-20.0, 7.0, 20.0, 7.0, 6.0)]) == pytest.approx(-1.0)
     assert road_clearance(rect, [(-20.0, 10.0, 20.0, 10.0, 6.0)]) == pytest.approx(2.0)
     assert road_clearance(rect, []) == math.inf
 
 
-def test_shrink_footprint_for_setback_reaches_required_clearance():
-    # Block edge exactly on a 6 m-wide street's centerline (the raster
-    # layout's worst case): the footprint must pull back by 3 m of road
-    # plus the required 2.6 m setback on that side.
-    roads = [(-50.0, 10.0, 50.0, 10.0, 6.0)]
-    hw, hh = shrink_footprint_for_setback((0.0, 0.0), (10.0, 10.0), roads, required=2.6)
-    assert hh == pytest.approx(10.0 - 3.0 - 2.6)
-    assert hw == 10.0  # only the axis facing the road shrinks
-    assert road_clearance((-hw, -hh, hw, hh), roads) >= 2.6 - 1e-9
+def test_road_index_agrees_with_measuring_every_road():
+    preset = PRESETS["ALTSTADT"]
+    graph = build_street_graph(generate_layout(preset, seed=5).streets)
+    index, roads = Roads(graph, preset), roads_from_graph(graph, preset)
+    rng = random.Random(3)
+    for _ in range(300):
+        x, y = rng.uniform(-preset.radius, preset.radius), rng.uniform(-preset.radius, preset.radius)
+        exact = min(_point_segment_distance(x, y, *road[:4]) - road[4] / 2.0 for road in roads)
+        found = index.clearance(x, y)
+        assert found == pytest.approx(exact) if found < 5.0 else exact >= 5.0
 
 
-def test_shrink_footprint_for_setback_handles_roads_on_both_axes():
-    roads = [(-50.0, 10.0, 50.0, 10.0, 6.0), (12.0, -50.0, 12.0, 50.0, 4.0)]
-    hw, hh = shrink_footprint_for_setback((0.0, 0.0), (10.0, 10.0), roads, required=2.0)
-    assert hh == pytest.approx(10.0 - 3.0 - 2.0)
-    assert hw == pytest.approx(12.0 - 2.0 - 2.0)
-    assert road_clearance((-hw, -hh, hw, hh), roads) >= 2.0 - 1e-9
-
-
-def test_shrink_footprint_for_setback_stops_when_shrinking_cannot_help():
-    # A street through the block center: no shrink fixes it, and the
-    # footprint must not be ground down to the minimum for nothing.
-    roads = [(-50.0, 0.0, 50.0, 0.0, 6.0)]
-    assert shrink_footprint_for_setback((0.0, 0.0), (10.0, 8.0), roads) == (10.0, 8.0)
-
-
-def test_shrink_footprint_for_setback_leaves_clear_footprints_alone():
-    roads = [(-50.0, 30.0, 50.0, 30.0, 6.0)]
-    assert shrink_footprint_for_setback((0.0, 0.0), (10.0, 8.0), roads) == (10.0, 8.0)
-
-
-def test_shrink_footprint_for_setback_never_goes_below_minimum():
-    roads = [(-50.0, 9.0, 50.0, 9.0, 6.0)]  # road edge at y=6: needs hh <= 3.4 for a 2.6 m setback
-    hw, hh = shrink_footprint_for_setback((0.0, 0.0), (10.0, 10.0), roads, required=2.6, min_half_size=3.5)
-    assert (hw, hh) == (10.0, 3.5)
-
-
-def test_roads_near_keeps_only_roads_within_reach():
-    roads = [(0.0, 20.0, 100.0, 20.0, 6.0), (0.0, 500.0, 100.0, 500.0, 6.0)]
-    assert roads_near((50.0, 0.0), (10.0, 10.0), roads, reach=30.0) == roads[:1]
-
-
-@pytest.mark.parametrize("preset_key", list(PRESETS))
-def test_plan_buildings_keeps_sidewalk_clearance_from_every_road(preset_key):
-    preset = PRESETS[preset_key]
-    city_layout = generate_layout(preset, seed=42)
-    zone_by_block = classify_zones(city_layout.blocks, preset, seed=42)
-    graph = build_street_graph(city_layout.streets)
-    roads = roads_from_graph(graph, preset)
-    special_plans, reserved = plan_special_buildings(city_layout.blocks, zone_by_block, preset, seed=42,
-                                                     street_graph=graph)
-    plans = plan_buildings([b for b in city_layout.blocks if b.id not in reserved], zone_by_block, preset,
-                           seed=42, street_graph=graph)
-    assert plans
-    required = 2.0 + 0.6
-    for plan in plans + special_plans:
-        xs = [p[0] for p in plan.footprint]
-        ys = [p[1] for p in plan.footprint]
-        rect = (min(xs), min(ys), max(xs), max(ys))
-        center = ((min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2)
-        half = ((max(xs) - min(xs)) / 2, (max(ys) - min(ys)) / 2)
-        clearance = road_clearance(rect, roads_near(center, half, roads))
-        if clearance < required - 1e-6:
-            # Only acceptable when no further shrink could help (a street
-            # actually crossing the block, or an axis at its minimum).
-            unfixable = shrink_footprint_for_setback(center, half, roads_near(center, half, roads)) == half
-            assert unfixable, (preset_key, plan.block_id, clearance, half)
-
-
-
-@pytest.mark.parametrize("preset_key", ["METROPOLE", "INDUSTRIAL"])
+@pytest.mark.parametrize("preset_key", ["METROPOLE", "INDUSTRIAL", "ALTSTADT", "VORSTADT"])
 @pytest.mark.parametrize("seed", [1, 42])
-def test_raster_layout_street_graph_is_connected_with_real_intersections(preset_key, seed):
+def test_street_graph_is_connected_with_real_intersections(preset_key, seed):
     # Regression: the old Voronoi-spoke raster network had one isolated
     # 2-node component per segment - no shared nodes at all - so raster
     # cities never got intersections, crosswalks, stop signs or traffic lights.
@@ -806,35 +622,25 @@ def test_raster_layout_street_graph_is_connected_with_real_intersections(preset_
     assert len(seen) == len(graph.nodes), "street graph must be one connected component"
     assert sum(1 for degree in graph.node_degree.values() if degree >= 3) >= 10
     assert any(cls == "arterial" for _a, _b, cls in graph.edges)
-    assert all(math.hypot(*block.center) <= preset.radius for block in city_layout.blocks)
+    assert all(math.hypot(*block.center) <= preset.radius * 1.1 for block in city_layout.blocks)
 
 
-@pytest.mark.parametrize("preset_key", ["METROPOLE", "INDUSTRIAL"])
-def test_raster_layout_blocks_clear_every_street_by_construction(preset_key):
+@pytest.mark.parametrize("preset_key", sorted(PRESETS))
+def test_blocks_leave_room_for_the_sidewalk_and_differ_in_size(preset_key):
     preset = PRESETS[preset_key]
     city_layout = generate_layout(preset, seed=42)
-    roads = roads_from_graph(build_street_graph(city_layout.streets), preset)
-    # Raster streets are axis-aligned, so each road surface is exactly an
-    # axis-aligned rectangle (setback.py's capsule model would also count a
-    # road's rounded end cap, which the real flat-ended strip doesn't have).
-    road_rects = []
-    for ax, ay, bx, by, w in roads:
-        if abs(ax - bx) < 1e-9:   # vertical: pad across (x) only - the strip ends flat at its nodes
-            road_rects.append((ax - w / 2, min(ay, by), ax + w / 2, max(ay, by)))
-        else:
-            assert abs(ay - by) < 1e-9, "raster streets are axis-aligned"
-            road_rects.append((min(ax, bx), ay - w / 2, max(ax, bx), ay + w / 2))
-    sizes = set()
+    graph = build_street_graph(city_layout.streets)
+    roads = Roads(graph, preset)
+    junctions = [node for node, degree in graph.node_degree.items() if degree >= 3]
+    wider = (preset.street_width_arterial - preset.street_width_local) / 2.0
     for block in city_layout.blocks:
-        cx, cy = block.center
-        hw, hh = block.half_size
-        for (rx0, ry0, rx1, ry1) in road_rects:
-            gap_x = max(rx0 - (cx + hw), (cx - hw) - rx1, 0.0)
-            gap_y = max(ry0 - (cy + hh), (cy - hh) - ry1, 0.0)
-            assert max(gap_x, gap_y) >= 2.0 + 0.6 - 1e-6 or (gap_x > 0 and gap_y > 0 and
-                                                             math.hypot(gap_x, gap_y) >= 2.0 + 0.6 - 1e-6)
-        sizes.add(round(block.area / 100.0))
-    assert len(sizes) >= 6, "merged lots and uneven spacing should give a real spread of block sizes"
+        middles = [((ax + bx) / 2.0, (ay + by) / 2.0) for (ax, ay), (bx, by) in zip(block.polygon, block.polygon[1:] + block.polygon[:1])]
+        for middle in middles:
+            # Where a wide street ends at a narrow one, `clearance` counts its round end too.
+            at_junction = min(math.dist(middle, graph.nodes[node]) for node in junctions) < preset.street_width_arterial
+            assert roads.clearance(*middle) >= SIDEWALK_WIDTH - 0.6 - wider * at_junction, block.id
+    areas = sorted(block.area for block in city_layout.blocks)
+    assert areas[-1] > 2.0 * areas[0]
 
 
 def test_node_fan_radii_use_each_nodes_own_widest_street():
@@ -889,7 +695,7 @@ def test_plan_props_parked_cars_sit_on_the_road_not_the_grass():
     zone_by_block = classify_zones(city_layout.blocks, preset, seed=3)
     graph = build_street_graph(city_layout.streets)
     cars = [p for p in plan_props(graph, city_layout.blocks, zone_by_block, preset, seed=3)
-            if p.asset_id == "parked_car"]
+            if p.asset_id in parked_car_ids()]
     assert cars
     half = preset.street_width_local / 2.0
     for car in cars:

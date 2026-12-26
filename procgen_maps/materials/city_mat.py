@@ -42,7 +42,7 @@ _NIGHT_PULSE_SPEED = 0.045       # radians/frame fed into the pulse sine, indepe
 _NIGHT_PULSE_RANGE = (0.6, 1.4)  # emission multiplier range - dips and rises around the base strength, never off
 
 _FACADE_COLORS = (
-    (0.55, 0.75, 0.85, 1.0),  # glass_tower
+    (0.52, 0.60, 0.66, 1.0),  # glass_tower
     (0.65, 0.65, 0.68, 1.0),  # office_block
     (0.55, 0.35, 0.28, 1.0),  # brick_commercial
     (0.75, 0.72, 0.65, 1.0),  # apartment_slab
@@ -59,7 +59,31 @@ _FACADE_COLORS = (
     (0.92, 0.92, 0.90, 1.0),  # hospital
     (0.42, 0.20, 0.18, 1.0),  # fire_station
     (0.80, 0.72, 0.52, 1.0),  # school
+    (0.86, 0.79, 0.66, 1.0),  # church
+    (0.80, 0.62, 0.42, 1.0),  # town_hall
+    # Other walls of the same facade types, see WALL_VARIANTS. The color ramp takes 32 in all.
+    (0.90, 0.88, 0.82, 1.0),  # 19 cottage, white
+    (0.66, 0.72, 0.58, 1.0),  # 20 cottage, sage
+    (0.86, 0.62, 0.52, 1.0),  # 21 cottage, rose
+    (0.56, 0.28, 0.22, 1.0),  # 22 townhouse, dark red brick
+    (0.80, 0.68, 0.48, 1.0),  # 23 townhouse, buff brick
+    (0.62, 0.72, 0.80, 1.0),  # 24 townhouse, pale blue plaster
+    (0.86, 0.66, 0.34, 1.0),  # 25 mixed_use, ochre
+    (0.76, 0.44, 0.32, 1.0),  # 26 mixed_use, terracotta
+    (0.88, 0.80, 0.64, 1.0),  # 27 mixed_use, cream
+    (0.50, 0.63, 0.60, 1.0),  # 28 shopfront, teal
+    (0.80, 0.62, 0.48, 1.0),  # 29 apartment_slab, warm
+    (0.42, 0.29, 0.24, 1.0),  # 30 brick_commercial, brown
+    (0.64, 0.50, 0.44, 1.0),  # 31 apartment_tower, clay
 )
+# Facade material index -> the walls its buildings may have.
+WALL_VARIANTS = {2: (2, 30), 3: (3, 3, 29), 4: (4, 4, 31), 5: (5, 22, 23, 24), 6: (6, 19, 20, 21), 7: (7, 28), 11: (11, 25, 26, 27)}
+
+
+def wall_index(material_index: int, tint: float) -> int:
+    """The row of _FACADE_COLORS for one building; `tint` is its random number between 0 and 1."""
+    walls = WALL_VARIANTS.get(material_index, (material_index,))
+    return walls[int(tint * 997.0) % len(walls)]
 
 
 def get_or_create_city_material():
@@ -176,7 +200,7 @@ def get_or_create_city_material():
 
 # Which wall each facade type is built of; everything else is rendered plaster.
 # Indices into _FACADE_COLORS.
-BRICK_FACADES = (2, 5, 9, 15, 16)              # brick_commercial, townhouse, factory_hall, fire_station, school
+BRICK_FACADES = (2, 5, 9, 15, 16, 22, 23, 30)  # brick_commercial, townhouse, factory_hall, fire_station, school
 CONCRETE_FACADES = (0, 1, 8, 10, 12, 13)       # glass_tower, office_block, warehouse, industrial_tower, supermarket, police
 
 
@@ -647,7 +671,7 @@ def _configure_facade_ramp(color_ramp):
     elements[0].color = _FACADE_COLORS[0]
     count = len(_FACADE_COLORS)
     for index, color in enumerate(_FACADE_COLORS[1:], start=1):
-        element = elements.new(index / (count - 1))
+        element = elements.new((index - 0.5) / (count - 1))       # halfway: EEVEE samples the ramp in 256 steps
         element.color = color
 
 

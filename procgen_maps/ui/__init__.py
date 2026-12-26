@@ -14,7 +14,7 @@ from ..rendering.grading import GRADES
 from ..utils._registry import register_classes, unregister_classes
 from . import operators, panels
 
-_PRESET_ITEMS = [(key, preset.name, f"{preset.name}: {preset.radius:.0f} m radius, {preset.layout_mode} layout, "
+_PRESET_ITEMS = [(key, preset.name, f"{preset.name}: {preset.radius:.0f} m radius, {preset.layout_mode} streets, "
                                      f"{preset.building_height_range[0]:.0f}-{preset.building_height_range[1]:.0f} m buildings")
                  for key, preset in PRESETS.items()]
 
@@ -47,6 +47,14 @@ def _on_graphics_level_update(self, context):
     operators.apply_graphics_level(context, self.graphics_level)
 
 
+def _on_weather_update(self, context):
+    operators.apply_weather(context, self.weather)
+
+
+def _on_season_update(self, context):
+    operators.apply_season(context, self.season)
+
+
 _GRADE_ITEMS = [(key, grade.label, grade.description) for key, grade in GRADES.items()]
 _BALANCED = GRAPHICS_LEVELS["BALANCED"]
 
@@ -59,6 +67,29 @@ LIGHTING_PRESETS = {
     "GOLDEN_HOUR": (0.12, 3.6, 1.0, -2.2),
     "OVERCAST_SOFT": (0.75, 2.4, 0.35, -2.4),
 }
+
+_LAYOUT_ITEMS = (
+    ("grid", "Grid", "Even rows and columns of blocks"),
+    ("raster", "Uneven Grid", "Rows and columns of uneven width, some blocks merged"),
+    ("organic", "Organic", "Every row has its own cross streets, bent by the Curvature setting"),
+    ("radial", "Radial", "Rings and avenues around a market square, with a ring canal"),
+    ("custom", "Own Streets", "The curves in the collection ProcgenMaps_StreetCurves; Edit Streets fills it"),
+)
+_LAYOUT_NUMBERS = {item[0]: number for number, item in enumerate(_LAYOUT_ITEMS)}
+# Settings that start out as the chosen preset's value and may then be changed.
+CITY_SHAPE_FIELDS = {"layout_mode": "layout_mode", "city_radius": "radius", "block_size": "block_size", "curvature": "curvature",
+                     "lot_width": "lot_width", "openness": "openness", "density": "density", "enable_outskirts": "outskirts",
+                     "traffic": "traffic"}
+_DEFAULT_PRESET = PRESETS["METROPOLE"]
+
+
+def _on_preset_update(self, context):
+    preset = PRESETS[self.preset]
+    for setting, attribute in CITY_SHAPE_FIELDS.items():
+        self[setting] = _LAYOUT_NUMBERS[preset.layout_mode] if setting == "layout_mode" else getattr(preset, attribute)
+    self["height_scale"] = 1.0
+    self["enable_water"] = preset.water != "none"
+
 
 # The dynamic enum's item tuples must outlive the callback (Blender keeps
 # only references to the strings), hence this module-level cache.
@@ -83,8 +114,8 @@ def _user_preset_items(self, context):
 
 class ProcgenMapsSettings(bpy.types.PropertyGroup):
     preset: bpy.props.EnumProperty(
-        name="Preset", items=_PRESET_ITEMS, default="METROPOLE",
-        description="City archetype: size, block size, layout mode, building heights, zone mix and prop density")
+        name="Preset", items=_PRESET_ITEMS, default="METROPOLE", update=_on_preset_update,
+        description="City archetype: streets, size, building heights, zone mix and prop density; resets the City Shape settings")
     seed: bpy.props.IntProperty(
         name="Seed", default=0, min=0,
         description="Random seed shared by terrain, city and dungeon; the same seed and preset always give the same map")
@@ -97,6 +128,36 @@ class ProcgenMapsSettings(bpy.types.PropertyGroup):
     use_terrain: bpy.props.BoolProperty(
         name="Terrain", default=True,
         description="Generate All builds the terrain first and the city follows its surface; off, the city sits on z = 0")
+    layout_mode: bpy.props.EnumProperty(
+        name="Streets", items=_LAYOUT_ITEMS, default=_DEFAULT_PRESET.layout_mode,
+        description="How the street network is laid out")
+    city_radius: bpy.props.FloatProperty(
+        name="City Radius", default=_DEFAULT_PRESET.radius, min=60.0, max=600.0, subtype='DISTANCE',
+        description="Size of the city; the terrain around it grows along")
+    block_size: bpy.props.FloatProperty(
+        name="Block Size", default=_DEFAULT_PRESET.block_size, min=30.0, max=160.0, subtype='DISTANCE',
+        description="Average distance between two parallel streets")
+    curvature: bpy.props.FloatProperty(
+        name="Curvature", default=_DEFAULT_PRESET.curvature, min=0.0, max=1.0, subtype='FACTOR',
+        description="How far the streets swing away from straight lines")
+    lot_width: bpy.props.FloatProperty(
+        name="Lot Width", default=_DEFAULT_PRESET.lot_width, min=9.0, max=60.0, subtype='DISTANCE',
+        description="Street front per lot; small lots give many small houses, large ones few big buildings")
+    openness: bpy.props.FloatProperty(
+        name="Openness", default=_DEFAULT_PRESET.openness, min=0.0, max=1.0, subtype='FACTOR',
+        description="0: closed rows of houses right at the sidewalk; 1: detached houses with front yards and gardens")
+    density: bpy.props.FloatProperty(
+        name="Built Lots", default=_DEFAULT_PRESET.density, min=0.0, max=1.0, subtype='FACTOR',
+        description="Share of the lots that get a building; the others become gardens, groves and meadows")
+    height_scale: bpy.props.FloatProperty(
+        name="Height", default=1.0, min=0.3, max=3.0,
+        description="Multiplies the preset's building heights")
+    enable_outskirts: bpy.props.BoolProperty(
+        name="Country Road", default=_DEFAULT_PRESET.outskirts,
+        description="A road from the city to the edge of the map with a few houses along it")
+    traffic: bpy.props.FloatProperty(
+        name="Traffic", default=_DEFAULT_PRESET.traffic, min=0.0, max=1.0, subtype='FACTOR',
+        description="How many cars drive around (0 = none). They move when the timeline plays and never collide")
     enable_parks: bpy.props.BoolProperty(
         name="Parks", default=True,
         description="Keep the preset's park blocks (paths, fountain, benches, trees); off, those blocks get buildings")
@@ -108,7 +169,7 @@ class ProcgenMapsSettings(bpy.types.PropertyGroup):
         description="Parked cars in the kerbside lane of local streets (never in the Dorf preset)")
     enable_water: bpy.props.BoolProperty(
         name="River", default=True,
-        description="Run a river through the city: blocks in its path become water, streets crossing it become bridges")
+        description="Run a river through the city (a ring canal in radial cities); streets that cross it become bridges")
     night_mode: bpy.props.BoolProperty(
         name="Night Mode", default=False, update=_on_night_mode_update,
         description="Lit windows (apartments and office floors), street lamp lights, and the sun dipped below the horizon")
@@ -149,10 +210,10 @@ class ProcgenMapsSettings(bpy.types.PropertyGroup):
     # night, a lower window glow (0.25 clipped every lit pane to white) and
     # stronger lamps so their pools actually read on the ground.
     window_emission_strength: bpy.props.FloatProperty(
-        name="Window Glow", default=0.35, min=0.0, max=5.0, update=_on_window_emission_update,
+        name="Window Glow", default=0.28, min=0.0, max=5.0, update=_on_window_emission_update,
         description="Emission strength of the lit window panes in night mode")
     street_lamp_energy: bpy.props.FloatProperty(
-        name="Street Lamp Energy", default=350.0, min=0.0, max=5000.0, update=_on_street_lamp_energy_update,
+        name="Street Lamp Energy", default=550.0, min=0.0, max=5000.0, update=_on_street_lamp_energy_update,
         description="Power (W) of the point light at every street lamp in night mode")
     lighting_preset: bpy.props.EnumProperty(
         name="Lighting Preset",
@@ -169,12 +230,15 @@ class ProcgenMapsSettings(bpy.types.PropertyGroup):
         name="Haze", default=0.3, min=0.0, max=1.0,
         description="Aerial perspective: how strongly distant geometry fades toward the sky color",
         update=_on_sun_setting_update)
+    clouds: bpy.props.FloatProperty(
+        name="Clouds", default=0.35, min=0.0, max=1.0, subtype='FACTOR', update=_on_sun_setting_update,
+        description="Cloud cover: 0 a clear sky, 0.35 some white clouds, 1 an overcast sky without shadows. They drift with the timeline")
     exposure_day: bpy.props.FloatProperty(
         name="Exposure (Day)", default=-3.9, min=-8.0, max=4.0,
         description="Film exposure (EV) applied in day mode",
         update=_on_sun_setting_update)
     exposure_night: bpy.props.FloatProperty(
-        name="Exposure (Night)", default=1.0, min=-8.0, max=4.0,
+        name="Exposure (Night)", default=1.5, min=-8.0, max=4.0,
         description="Film exposure (EV) applied in night mode",
         update=_on_sun_setting_update)
 
@@ -246,6 +310,43 @@ class ProcgenMapsSettings(bpy.types.PropertyGroup):
         name="Vignette", default=_BALANCED["vignette"], min=0.0, max=1.0, update=_on_graphics_update,
         description="Darkens the corners of the image")
 
+    # Animation panel: everything here moves with the timeline (rendering/effects.py, rendering/flight.py).
+    show_smoke: bpy.props.BoolProperty(
+        name="Smoke", default=True, update=_on_graphics_update,
+        description="Smoke from factory stacks and from some of the houses' chimneys")
+    show_birds: bpy.props.BoolProperty(
+        name="Birds", default=True, update=_on_graphics_update, description="A few flocks of birds circling over the roofs")
+    wind: bpy.props.FloatProperty(
+        name="Wind", default=0.4, min=0.0, max=1.0, subtype='FACTOR', update=_on_graphics_update,
+        description="Moves trees, smoke, rain and snow")
+    weather: bpy.props.EnumProperty(
+        name="Weather", default="CLEAR", update=_on_weather_update,
+        items=(("CLEAR", "Clear", "Dry streets, no precipitation"),
+               ("RAIN", "Rain", "Falling rain and wet, reflecting streets"),
+               ("SNOW", "Snow", "Falling snow and a snow cover")),
+        description="Sets precipitation, wetness and snow cover together; wetness and cover stay editable afterwards")
+    weather_strength: bpy.props.FloatProperty(
+        name="Intensity", default=0.6, min=0.0, max=1.0, subtype='FACTOR', update=_on_graphics_update,
+        description="How densely it rains or snows (in a box around the scene camera)")
+    season: bpy.props.EnumProperty(
+        name="Season", default="SUMMER", update=_on_season_update,
+        items=(("SUMMER", "Summer", "Green trees"), ("AUTUMN", "Autumn", "Broad-leaved trees in red, orange and yellow"),
+               ("WINTER", "Winter", "Bare broad-leaved trees and a snow cover")),
+        description="What the trees look like")
+    snow_cover: bpy.props.FloatProperty(
+        name="Snow Cover", default=0.0, min=0.0, max=1.0, subtype='FACTOR', update=_on_graphics_update,
+        description="Snow on roofs, ground, trees and cars; streets stay partly clear")
+    flight_kind: bpy.props.EnumProperty(
+        name="Path", default="FLYOVER",
+        items=(("FLYOVER", "Flyover", "From the edge of the map low over the roofs and out on the other side"),
+               ("ORBIT", "Orbit", "Once around the city, a seamless loop"),
+               ("DRIVE", "Drive", "Behind one of the moving cars through the streets (needs Traffic)")),
+        description="Where the flight camera goes")
+    flight_seconds: bpy.props.FloatProperty(
+        name="Seconds", default=12.0, min=2.0, max=120.0, description="Length of the flight")
+    flight_samples: bpy.props.IntProperty(
+        name="Samples", default=32, min=1, max=256, description="EEVEE samples per frame of the video")
+
     # Custom presets (config/user_presets.py): JSON files in the user config dir.
     user_preset_name: bpy.props.StringProperty(
         name="Preset Name", default="My Preset",
@@ -283,6 +384,9 @@ class ProcgenMapsSettings(bpy.types.PropertyGroup):
         name="Walkable Ground", default=True,
         description="One navmesh-friendly mesh per map: downsampled terrain + streets + park paths "
                     "(Ground_Walkable) and the dungeon floors (Dungeon_Walkable)")
+    export_animations: bpy.props.BoolProperty(
+        name="Moving Cars", default=True,
+        description="Export the traffic with one looping clip per car; without it the cars stand still on the road")
 
     showcase_angle: bpy.props.EnumProperty(
         name="Angle",

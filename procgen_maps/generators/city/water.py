@@ -1,8 +1,8 @@
 """River water surface, banks and bridges.
 
-The river itself is planned in layout.py (`plan_river` -> `RiverSpec`): it
-runs through one column of the street grid, so lots never touch it and
-the cross streets spanning that column are the bridges. This module is
+The river itself is planned in layout.py (`RiverSpec`): it runs through a
+band of its own between two streets, so lots never touch it and the cross
+streets spanning that band are the bridges. This module is
 the build half plus the small pure helpers around it:
 
 - `bridge_edges` (pure) finds the street edges that span the river.
@@ -19,6 +19,7 @@ the build half plus the small pure helpers around it:
 import math
 from typing import List, Tuple
 
+from ...utils.polygon import Box
 from .layout import RiverSpec
 from .setback import SIDEWALK_WIDTH
 from .streets import CURB_HEIGHT, ROAD_LIFT, StreetGraph, node_fan_radii, sidewalk_trim
@@ -41,18 +42,10 @@ _ARCH_DEPTH = 1.6          # how far the arched soffit dips at the springing
 
 
 def bridge_edges(graph: StreetGraph, river: RiverSpec) -> List[int]:
-    """Indices of the street edges that cross the river: their midpoint is
-    inside the river's column and the edge runs across it. Pure Python."""
+    """Indices of the street edges that cross the river's centerline. Pure Python."""
     if river is None:
         return []
-    x_lo, x_hi = river.x_range
-    result = []
-    for index, (a, b, _cls) in enumerate(graph.edges):
-        (ax, ay), (bx, by) = graph.nodes[a], graph.nodes[b]
-        mid_x = (ax + bx) / 2.0
-        if x_lo + 0.5 < mid_x < x_hi - 0.5 and abs(bx - ax) > abs(by - ay):
-            result.append(index)
-    return result
+    return [index for index, (a, b, _cls) in enumerate(graph.edges) if river.crossed_by(graph.nodes[a], graph.nodes[b])]
 
 
 def build_water_mesh(river: RiverSpec, terrain_params, collection=None):
@@ -156,17 +149,20 @@ def build_bridges(graph: StreetGraph, river: RiverSpec, preset, terrain_params, 
         (ax, ay), (bx, by) = graph.nodes[a], graph.nodes[b]
         if ax > bx:
             (ax, ay), (bx, by), a, b = (bx, by), (ax, ay), b, a
+        # Built lying along x from its start, then turned and moved into place.
+        base, length = len(verts), math.hypot(bx - ax, by - ay)
+        way = Box(ax, ay, 0.0, 0.0, math.atan2(by - ay, bx - ax))
         width = preset.street_width_arterial if street_class == "arterial" else preset.street_width_local
         half = width / 2.0 + SIDEWALK_WIDTH
         trim_a = sidewalk_trim(graph.node_degree.get(a, 0), radii[a])
         trim_b = sidewalk_trim(graph.node_degree.get(b, 0), radii[b])
-        x0, x1 = ax + trim_a, bx - trim_b
+        x0, x1 = trim_a, length - trim_b
         if x1 - x0 < 2.0:
             continue
-        y = (ay + by) / 2.0
+        y = 0.0
         z_a, z_b = height(ax, ay) + ROAD_LIFT, height(bx, by) + ROAD_LIFT
         # Under the lowest point the road strip reaches anywhere on the span.
-        road_low = min(height(x0 + (x1 - x0) * k / 16.0, y + side * half) for k in range(17) for side in (-1.0, 0.0, 1.0))
+        road_low = min(height(*way.world(x0 + (x1 - x0) * k / 16.0, side * half)) for k in range(17) for side in (-1.0, 0.0, 1.0))
         deck_top = min(z_a, z_b, road_low + ROAD_LIFT) - 0.02
         box(x0, x1, y - half, y + half, deck_top - _DECK_THICKNESS, deck_top, 0)
         # A fascia band along both deck edges so the deck has a visible
@@ -206,6 +202,7 @@ def build_bridges(graph: StreetGraph, river: RiverSpec, preset, terrain_params, 
             if span_hi - span_lo < 3.0:
                 continue
             arch(span_lo, span_hi, y - half * 0.85, y + half * 0.85, soffit_top, arch_depth)
+        verts[base:] = [(*way.world(x, y), z) for x, y, z in verts[base:]]
 
     mesh = bpy.data.meshes.new(BRIDGES_OBJECT_NAME)
     mesh.from_pydata(verts, [], faces)

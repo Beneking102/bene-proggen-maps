@@ -5,13 +5,13 @@ import math
 
 import pytest
 
+from procgen_maps.assets.library import parked_car_ids
 from procgen_maps.config.presets import PRESETS
 from procgen_maps.generators.city import plan_city
 from procgen_maps.generators.city.buildings import BuildingPlan, FacadeType
-from procgen_maps.generators.city.layout import Block
-from procgen_maps.generators.city.parking import ParkingLotSpec, plan_parking_lots_for_supermarkets
+from procgen_maps.generators.city.parking import ParkingLotSpec
 from procgen_maps.generators.city.props import PropPlacement, plan_props, street_prop_trims
-from procgen_maps.generators.city.setback import SIDEWALK_WIDTH, road_clearance
+from procgen_maps.generators.city.setback import SIDEWALK_WIDTH, Roads
 from procgen_maps.generators.city.signage import plan_signage
 from procgen_maps.generators.city.streets import (StreetGraph, build_street_graph, corner_sidewalk_paths,
                                                    node_corridor_discs, node_fan_radii, road_corridors)
@@ -99,7 +99,7 @@ def test_street_props_keep_clear_of_the_crossing_street():
     fan_clear = preset.street_width_arterial / 2.0 + SIDEWALK_WIDTH
     for placement in placements:
         x, y, _z = placement.location
-        if placement.asset_id == "parked_car":
+        if placement.asset_id in parked_car_ids():
             # Cars park on the road by design, but never in the crossing/crosswalk zone.
             assert math.hypot(x, y) > fan_clear, placement
             continue
@@ -169,21 +169,18 @@ def test_traffic_light_stands_on_the_corner_not_in_the_crossing_street():
         assert abs(x) > half + 0.01 and abs(y) > half + 0.01, light
 
 
-def test_parking_lot_front_is_pulled_back_from_the_road():
-    """Grid blocks overlap their arterials by ~1.7 m, so a lot reaching the
-    block's front edge was asphalt-on-asphalt."""
-    block = Block(id=0, center=(0.0, 0.0), half_size=(15.0, 15.0))
-    supermarket = FacadeType("supermarket", ("commercial",), 0.35, 4.0, "flat", 12)
-    plan = BuildingPlan(0, [(-8.0, -3.0), (8.0, -3.0), (8.0, 13.0), (-8.0, 13.0)], 1, 5.5, supermarket)
-    # A 14 m wide road whose centerline sits 1.7 m inside the block's front edge (y = -15).
-    roads = [(-100.0, -13.3 - 7.0, 100.0, -13.3 - 7.0, 14.0)]
-    without = plan_parking_lots_for_supermarkets([block], [plan])
-    with_roads = plan_parking_lots_for_supermarkets([block], [plan], roads=roads)
-    assert len(without) == len(with_roads) == 1
-    lot = with_roads[0]
-    rect = (lot.cx - lot.half_width, lot.cy - lot.half_depth, lot.cx + lot.half_width, lot.cy + lot.half_depth)
-    assert road_clearance(rect, roads) >= SIDEWALK_WIDTH - 1e-6
-    assert lot.half_depth < without[0].half_depth
+@pytest.mark.parametrize("preset_key", ("METROPOLE", "KLEINSTADT", "ALTSTADT"))
+def test_parking_lots_lie_in_front_of_their_supermarket_and_off_the_road(preset_key):
+    preset = PRESETS[preset_key]
+    for seed in range(3):
+        plan = plan_city(preset, seed=seed)
+        roads = Roads(plan.street_graph, preset)
+        for lot in plan.parking_lot_specs:
+            market = next(p for p in plan.special_building_plans if p.block_id == lot.block_id and p.facade.key == "supermarket")
+            _x, y = market.frame.local(lot.cx, lot.cy)
+            assert y < market.extent[1], "the front of a building is its lower edge"
+            assert roads.box_clearance(lot.box) >= SIDEWALK_WIDTH - 0.06
+            assert not any(lot.box.overlaps(box, 0.02) for p in plan.all_building_plans for box in p.boxes)
 
 
 # --- the validator itself ----------------------------------------------------
@@ -193,7 +190,7 @@ def _plan_with(buildings=(), props=(), signs=(), lots=(), graph=None):
     from procgen_maps.generators.city.layout import CityLayout
 
     graph = graph if graph is not None else _cross_graph()
-    return CityPlan(CityLayout(), {}, graph, list(buildings), [], list(props), list(signs), list(lots))
+    return CityPlan(CityLayout(), {}, graph, list(buildings), [], list(props), list(signs), list(lots), [], [], [], [])
 
 
 def test_validator_detects_overlapping_buildings_and_buildings_on_roads():

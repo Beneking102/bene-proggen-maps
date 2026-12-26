@@ -139,10 +139,21 @@ def _street_details(nb, u, v, abs_v, half_width, end_distance, position):
     repair = both(there, within(edge, 0.0))
     joint = both(there, within(nb.math('ABSOLUTE', edge), 0.035))
 
-    # Cracks sealed with tar: the zero line of a large noise, in some places only.
-    crack = nb.noise(position, 0.17, detail=4.0, roughness=0.62)
-    line = within(nb.math('ABSOLUTE', nb.math('SUBTRACT', crack, 0.5)), 0.0035)
-    where = nb.math('GREATER_THAN', nb.noise(position, 0.035, detail=1.0), 0.52)
+    # Cracks sealed with tar: the edges of large, warped cells, in some places only.
+    warp = nb.new("ShaderNodeTexNoise")
+    warp.inputs["Scale"].default_value, warp.inputs["Detail"].default_value = 0.9, 4.0
+    nb.links.new(position, warp.inputs["Vector"])
+    bend = nb.new("ShaderNodeVectorMath")
+    bend.operation = 'MULTIPLY_ADD'
+    nb.links.new(warp.outputs["Color"], bend.inputs[0])
+    bend.inputs[1].default_value = (2.6, 2.6, 0.0)
+    nb.links.new(position, bend.inputs[2])
+    cells = nb.new("ShaderNodeTexVoronoi")
+    cells.voronoi_dimensions, cells.feature = '2D', 'DISTANCE_TO_EDGE'
+    cells.inputs["Scale"].default_value = 0.13
+    nb.links.new(bend.outputs["Vector"], cells.inputs["Vector"])
+    line = within(cells.outputs["Distance"], 0.0032)
+    where = both(nb.math('GREATER_THAN', nb.noise(position, 0.035, detail=1.0), 0.50), nb.math('GREATER_THAN', nb.noise(position, 0.22, detail=1.0), 0.47))
     seam = nb.math('MAXIMUM', joint, both(both(line, where), within(abs_v, 100.0)))
 
     # Manhole covers in a lane, slotted drains along the curb.

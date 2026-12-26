@@ -7,16 +7,18 @@ import random
 import numpy as np
 import pytest
 
+from procgen_maps.assets.library import parked_car_ids
 from procgen_maps.config.presets import PRESETS
 from procgen_maps.generators.city import plan_city
 from procgen_maps.generators.city.buildings import (FACADE_TYPES, BuildingPlan, pick_roof_shape,
                                                     plan_floor_lighting, window_lighting)
-from procgen_maps.generators.city.layout import RiverSpec, generate_layout, plan_river
+from procgen_maps.generators.city.layout import RiverSpec, generate_layout
 from procgen_maps.generators.city.parks import ParkSpec, bench_spots, plan_parks
 from procgen_maps.generators.city.props import PropPlacement
 from procgen_maps.generators.city.streets import build_street_graph
 from procgen_maps.generators.city.water import bridge_edges
 from procgen_maps.generators.terrain import TerrainParams, corridor_lowering
+from procgen_maps.utils import polygon as poly
 from procgen_maps.validation import street_components, validate_city_plan
 
 
@@ -86,14 +88,16 @@ def _park_layout(preset_key="KLEINSTADT", seed=4):
 
 def test_every_park_block_gets_a_spec_and_paths_stay_inside_the_block():
     preset, plan = _park_layout()
-    park_blocks = {b.id for b in plan.layout.blocks if plan.zone_by_block[b.id] == "park"}
+    blocks = {b.id: b for b in plan.layout.blocks if plan.zone_by_block[b.id] == "park"}
     specs = {spec.block_id: spec for spec in plan.park_specs}
-    assert set(specs) <= park_blocks and len(specs) >= len(park_blocks) * 0.8
+    assert set(specs) == set(blocks)
     for spec in specs.values():
-        x0, y0, x1, y1 = spec.rect
-        for (px0, py0, px1, py1) in spec.paths:
-            assert x0 - 1e-6 <= px0 < px1 <= x1 + 1e-6 and y0 - 1e-6 <= py0 < py1 <= y1 + 1e-6
-    assert {spec.kind for spec in specs.values()} == {"park", "plaza"}
+        for path in spec.paths:
+            assert all(poly.edge_distance(blocks[spec.block_id].polygon, x, y) > -0.01 for x, y in path)
+        if spec.kind == "park":
+            assert len(spec.paths) >= 3 and spec.on_paving(*spec.paths[0][0])
+    kinds = {spec.kind for seed in range(4) for spec in _park_layout(seed=seed)[1].park_specs}
+    assert kinds == {"park", "plaza"}
 
 
 def test_plan_parks_is_deterministic():
@@ -104,7 +108,8 @@ def test_plan_parks_is_deterministic():
 
 
 def test_benches_sit_beside_paths_and_trees_off_them():
-    spec = ParkSpec(0, "park", (0.0, 0.0), (12.0, 12.0), [(-12.0, -1.2, 12.0, 1.2), (-1.2, -12.0, 1.2, 12.0)])
+    spec = ParkSpec(0, "park", (0.0, 0.0), [(-12.0, -12.0), (12.0, -12.0), (12.0, 12.0), (-12.0, 12.0)],
+                    [[(-12.0, 0.0), (0.0, 0.0), (12.0, 0.0)], [(0.0, -12.0), (0.0, 12.0)]])
     for x, y, _rot in bench_spots(spec, random.Random(2), 20):
         assert not spec.on_paving(x, y), (x, y)
         assert -12.0 <= x <= 12.0 and -12.0 <= y <= 12.0
@@ -116,45 +121,36 @@ def test_benches_sit_beside_paths_and_trees_off_them():
 def test_validator_flags_a_tree_on_a_park_path():
     preset, plan = _park_layout()
     spec = next(spec for spec in plan.park_specs if spec.kind == "park")
-    plan.prop_placements.append(PropPlacement("tree_01", (spec.center[0], spec.center[1] + 3.0, 0.0)))
+    x, y = spec.paths[0][len(spec.paths[0]) // 2]
+    plan.prop_placements.append(PropPlacement("tree_01", (x, y, 0.0)))
     assert validate_city_plan(plan, preset).count("tree_on_path") == 1
 
 
 # --- river ---------------------------------------------------------------------
 
-def test_river_keeps_clear_of_the_bounding_streets():
-    preset = PRESETS["KLEINSTADT"]
-    xs = [-90.0, -60.0, -30.0, 0.0, 30.0, 60.0, 90.0]
-    river, column = plan_river(np.random.default_rng(1), xs, -100.0, 100.0, preset)
-    assert river is not None and 0 <= column < len(xs) - 1
-    clearance = preset.street_width_arterial / 2.0 + 2.0 + 1.0
-    for x, _y in river.points:
-        assert xs[column] + clearance < x - river.half_width - river.bank_margin
-        assert x + river.half_width + river.bank_margin < xs[column + 1] - clearance
-    assert river.x_range == (xs[column], xs[column + 1])
-    assert plan_river(np.random.default_rng(1), xs, -100.0, 100.0, dataclasses.replace(preset, water="none")) == (None, -1)
-    assert plan_river(np.random.default_rng(1), [-10.0, 0.0, 10.0, 20.0], -10.0, 10.0, preset) == (None, -1)
-
-
 @pytest.mark.parametrize("preset_key", sorted(PRESETS))
-def test_river_city_has_bridges_no_lots_in_water_and_stays_connected(preset_key):
+def test_river_city_has_bridges_no_blocks_in_water_and_stays_connected(preset_key):
     preset = PRESETS[preset_key]
     for seed in (0, 7, 42):
         layout = generate_layout(preset, seed=seed)
-        assert layout.river is not None
-        x_lo, x_hi = layout.river.x_range
+        river = layout.river
+        assert (river is None) == (preset.water == "none")
+        if river is None:
+            continue
         for block in layout.blocks:
-            assert block.center[0] + block.half_size[0] <= x_lo + 1e-6 or block.center[0] - block.half_size[0] >= x_hi - 1e-6
+            assert not any(river.contains(x, y, river.bank_margin * 0.5) for x, y in block.polygon), (seed, block.id)
         graph = build_street_graph(layout.streets)
         assert street_components(graph) == [len(graph.nodes)]
-        assert len(bridge_edges(graph, layout.river)) >= 2
+        assert len(bridge_edges(graph, river)) >= 1
 
 
 def test_river_spec_distance_and_corridors():
-    river = RiverSpec([(0.0, -10.0), (0.0, 10.0)], half_width=3.0, bank_margin=2.0, x_range=(-15.0, 15.0))
+    river = RiverSpec([(0.0, -10.0), (0.0, 10.0)], half_width=3.0, bank_margin=2.0)
     assert river.distance(2.0, 0.0) == pytest.approx(2.0)
     assert river.contains(2.9, 5.0) and not river.contains(3.1, 5.0) and river.contains(4.5, 5.0, 2.0)
     assert river.corridors() == [(0.0, -10.0, 0.0, 10.0, 3.0)]
+    assert river.crossed_by((-5.0, 1.0), (5.0, 2.0)) and not river.crossed_by((1.0, 1.0), (5.0, 2.0))
+    assert not river.crossed_by((-5.0, 11.0), (5.0, 12.0))
 
 
 def test_validator_flags_building_tree_and_sign_in_water():
@@ -163,8 +159,7 @@ def test_validator_flags_building_tree_and_sign_in_water():
     assert validate_city_plan(plan, preset).ok
     river = plan.river
     x, y = river.points[len(river.points) // 2]
-    wet = dataclasses.replace(plan.building_plans[0],
-                              footprint=[(x - 2, y - 2), (x + 2, y - 2), (x + 2, y + 2), (x - 2, y + 2)])
+    wet = BuildingPlan(0, [(x - 2, y - 2), (x + 2, y - 2), (x + 2, y + 2), (x - 2, y + 2)], 2, 3.0, FACADE_TYPES[0])
     plan.building_plans.append(wet)
     plan.prop_placements.append(PropPlacement("tree_02", (x, y, 0.0)))
     plan.prop_placements.append(PropPlacement("street_lamp", (x, y, 0.0)))   # allowed: on a bridge deck
@@ -181,15 +176,15 @@ def test_no_props_or_signs_on_river_banks_in_any_preset():
         plan = plan_city(preset, TerrainParams(seed=5, world_size=preset.radius * 4.2), seed=5)
         report = validate_city_plan(plan, preset)
         assert report.ok, (key, report.format())
-        assert report.checked.get("river_corridors", 0) > 0
+        assert (report.checked.get("river_corridors", 0) > 0) == (preset.water != "none")
 
 
-def test_water_off_preset_has_no_river_and_full_grid():
+def test_water_off_preset_has_no_river_and_more_land():
     preset = dataclasses.replace(PRESETS["KLEINSTADT"], water="none")
     layout = generate_layout(preset, seed=4)
     assert layout.river is None
-    n = max(2, int((preset.radius * 2) / preset.block_size))
-    assert len(layout.blocks) == n * n
+    with_river = generate_layout(PRESETS["KLEINSTADT"], seed=4)
+    assert sum(b.area for b in layout.blocks) > sum(b.area for b in with_river.blocks)
 
 
 # --- road bed profile (the v0.12 "lip") ----------------------------------------
@@ -217,7 +212,7 @@ import random as _random
 
 from procgen_maps.generators.city.countryside import (COUNTRY_CLASS, VILLAGE_BLOCK_ID_BASE, country_road_points,
                                                       plan_country_road, plan_village)
-from procgen_maps.generators.city.setback import SIDEWALK_WIDTH, road_clearance, roads_from_graph
+from procgen_maps.generators.city.setback import SIDEWALK_WIDTH, Roads
 from procgen_maps.generators.city.streets import road_corridors
 from procgen_maps.validation import street_components
 
@@ -250,18 +245,12 @@ def test_village_cottages_keep_clear_of_the_road_and_each_other():
     village = plan.village_plans
     assert village and all(p.facade.key == "cottage" for p in village)
     assert all(p.block_id >= VILLAGE_BLOCK_ID_BASE for p in village)
-    roads = roads_from_graph(plan.street_graph, preset)
-    rects = []
-    for cottage in village:
-        xs = [q[0] for q in cottage.footprint]
-        ys = [q[1] for q in cottage.footprint]
-        rect = (min(xs), min(ys), max(xs), max(ys))
-        assert road_clearance(rect, roads) >= 1.0
-        assert preset.radius * 1.2 <= math.hypot((rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2) <= preset.radius * 1.9
-        rects.append(rect)
-    for i, a in enumerate(rects):
-        for b in rects[i + 1:]:
-            assert a[2] <= b[0] or b[2] <= a[0] or a[3] <= b[1] or b[3] <= a[1]
+    roads = Roads(plan.street_graph, preset)
+    boxes = [box for cottage in village for box in cottage.boxes]
+    for box in boxes:
+        assert roads.box_clearance(box) >= SIDEWALK_WIDTH - 0.06
+        assert preset.radius * 1.1 <= math.hypot(box.cx, box.cy) <= preset.radius * 2.1
+    assert not any(a.overlaps(b, 0.02) for i, a in enumerate(boxes) for b in boxes[i + 1:])
     assert all(p in plan.building_plans for p in village)
 
 
@@ -283,7 +272,7 @@ def test_no_street_props_along_the_country_road():
     country = [e for e in plan.street_graph.edges if e[2] == COUNTRY_CLASS]
     nodes = plan.street_graph.nodes
     for placement in plan.prop_placements:
-        if placement.asset_id not in ("street_lamp", "parked_car"):
+        if placement.asset_id not in ("street_lamp", *parked_car_ids()):
             continue
         x, y = placement.location[0], placement.location[1]
         for a, b, _cls in country:

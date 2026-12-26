@@ -18,6 +18,7 @@ from procgen_maps.generators import landscape
 from procgen_maps.generators.city import setback
 from procgen_maps.materials import pbr_textures, wetness
 from procgen_maps.rendering import grading, reflections, sun, volumetrics
+from procgen_maps.utils.polygon import Box
 
 SIZE = 128
 
@@ -119,7 +120,7 @@ def test_cover_shares_leave_room_for_grass():
 def test_obstacle_clearance_measures_the_distance_to_every_kind():
     axis = np.arange(-20.0, 20.5, 1.0)
     clear = landscape.obstacle_clearance(axis, segments=[(-20.0, 0.0, 20.0, 0.0, 2.0)], discs=[(10.0, 10.0, 3.0)],
-                                         rects=[(-12.0, 8.0, -8.0, 12.0)])
+                                         polygons=[[(-12.0, 8.0), (-8.0, 8.0), (-8.0, 12.0), (-12.0, 12.0)]])
     at = lambda x, y: clear[int(y + 20), int(x + 20)]    # noqa: E731
     assert at(0, 0) < 0.0 and at(10, 10) < 0.0 and at(-10, 10) < 0.0
     assert at(0, 3) == pytest.approx(1.0) and at(10, 14) == pytest.approx(1.0) and at(-10, 13) == pytest.approx(1.0)
@@ -130,10 +131,10 @@ def test_road_clearance_shortcut_changes_no_result():
     rng = random.Random(3)
     roads = [tuple(rng.uniform(-100, 100) for _ in range(4)) + (rng.choice((6.0, 10.0)),) for _ in range(60)]
     for _ in range(200):
-        x, y, w, h = rng.uniform(-100, 100), rng.uniform(-100, 100), rng.uniform(0, 12), rng.uniform(0, 12)
-        rect = (x, y, x + w, y + h)
-        full = min(setback.rect_segment_distance(rect, road[:4]) - road[4] / 2.0 for road in roads)
-        assert setback.road_clearance(rect, roads) == full
+        x, y, w, h = rng.uniform(-100, 100), rng.uniform(-100, 100), rng.uniform(0, 6), rng.uniform(0, 6)
+        box = Box(x, y, w, h)
+        full = min(setback.rect_segment_distance((x - w, y - h, x + w, y + h), road[:4]) - road[4] / 2.0 for road in roads)
+        assert setback.road_clearance(box, roads) == pytest.approx(full)
 
 
 # --- reflections, sun, fog, wetness ---------------------------------------------------

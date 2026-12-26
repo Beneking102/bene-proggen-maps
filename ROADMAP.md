@@ -105,7 +105,7 @@ entry with renders. Order and scope may shift, but the themes are fixed.
 - [ ] Not done then: road markings in the glTF and a faster FBX export
   (both in v0.17), Metropole under 4 s.
 
-## v0.17 - Design and speed (this release)
+## v0.17 - Design and speed
 
 - [x] Modelled facades, roofs and ground floors with three detail levels.
 - [x] Road markings as geometry, seamless crossings, asphalt details.
@@ -114,8 +114,19 @@ entry with renders. Order and scope may shift, but the themes are fixed.
 - [ ] Not done: painted rooms behind the windows in the game export,
   Metropole under 4 s (4.2 s from the second generate on).
 
+## v0.18 - Natural cities (this release)
+
+- [x] Bent streets in five layouts, polygonal blocks, lots, two new presets.
+- [x] Streets and river drawn or edited by hand as curves.
+- [x] Ten building shapes, church and town hall, several wall colors.
+- [x] Moving traffic, smoke, birds, wind, rain, snow, seasons, clouds.
+- [x] Camera flights and video; car animations in glTF and FBX.
+- [ ] Not done: cars that obey stop signs and lights, regional road
+  markings, Metropole under 4 s (4.5 s from the second generate on).
+
 ## Later
 
+- Pedestrians; trams or a railway.
 - Per-block building meshes and faster prop planning for the Metropole.
 - A lake option, more than one country road, roads between villages.
 - Interior floors for more building types; more special buildings.

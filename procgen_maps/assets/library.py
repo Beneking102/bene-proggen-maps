@@ -21,7 +21,7 @@ _SEGMENTS_BY_DETAIL = {"high": 10, "medium": 6, "low": 4}
 class AssetDef:
     """One procedural placeholder asset: id, category, collision footprint and its mesh builder."""
     asset_id: str
-    category: str            # 'tree' | 'lamp' | 'bench' | 'car' | 'sign' | 'greenery' | 'street' | 'rooftop' | 'furniture'
+    category: str            # 'tree' | 'lamp' | 'bench' | 'car' | 'traffic' | 'sign' | 'greenery' | 'street' | 'rooftop' | 'furniture'
     footprint_radius: float  # meters, used for collision placement
     builder: Callable        # (detail: str) -> dict of primitive params (see assets/factory.py)
 
@@ -50,8 +50,10 @@ def _bench_builder(detail: str):
     return {"kind": "bench", "width": 1.4, "depth": 0.5, "height": 0.45, "detailed": detail == "high"}
 
 
-def _car_builder(detail: str):
-    return {"kind": "car", "length": 4.3, "width": 1.8, "height": 1.4, "segments": _SEGMENTS_BY_DETAIL[detail]}
+def _vehicle_builder(body, driving=False):
+    def builder(detail: str):
+        return {"kind": "vehicle", "body": body, "driving": driving, "segments": _SEGMENTS_BY_DETAIL[detail]}
+    return builder
 
 
 def _sign_builder(detail: str):
@@ -146,7 +148,14 @@ for _i in range(1, 13):
 
 ASSET_DEFS["street_lamp"] = AssetDef("street_lamp", "lamp", footprint_radius=0.4, builder=_lamp_builder)
 ASSET_DEFS["bench"] = AssetDef("bench", "bench", footprint_radius=0.9, builder=_bench_builder)
-ASSET_DEFS["parked_car"] = AssetDef("parked_car", "car", footprint_radius=2.4, builder=_car_builder)
+ASSET_DEFS["parked_car"] = AssetDef("parked_car", "car", footprint_radius=2.4, builder=_vehicle_builder("sedan"))
+ASSET_DEFS["parked_compact"] = AssetDef("parked_compact", "car", footprint_radius=2.1, builder=_vehicle_builder("compact"))
+ASSET_DEFS["parked_estate"] = AssetDef("parked_estate", "car", footprint_radius=2.5, builder=_vehicle_builder("estate"))
+ASSET_DEFS["parked_van"] = AssetDef("parked_van", "car", footprint_radius=2.8, builder=_vehicle_builder("van"))
+# The same vehicles with their lights on: moving traffic (generators/city/traffic.py).
+for _body, _radius in (("sedan", 2.4), ("compact", 2.1), ("estate", 2.5), ("van", 2.8), ("bus", 5.8)):
+    ASSET_DEFS[f"traffic_{_body}"] = AssetDef(f"traffic_{_body}", "traffic", footprint_radius=_radius,
+                                              builder=_vehicle_builder(_body, driving=True))
 ASSET_DEFS["sign"] = AssetDef("sign", "sign", footprint_radius=0.5, builder=_sign_builder)
 ASSET_DEFS["rooftop_unit"] = AssetDef("rooftop_unit", "rooftop", footprint_radius=1.0, builder=_rooftop_unit_builder)
 ASSET_DEFS["fountain"] = AssetDef("fountain", "landmark", footprint_radius=2.6, builder=_fountain_builder)
@@ -214,3 +223,13 @@ def assets_in_category(category: str) -> List[AssetDef]:
 def tree_asset_ids() -> List[str]:
     """The ids of all tree variants, in registration order."""
     return [a.asset_id for a in assets_in_category("tree")]
+
+
+def street_tree_ids() -> List[str]:
+    """The broad-leaved trees: a fir's low branches would block the sidewalk."""
+    return [asset_id for asset_id in tree_asset_ids() if ASSET_DEFS[asset_id].builder("low")["canopy_shape"] != "cone"]
+
+
+def parked_car_ids() -> List[str]:
+    """Parked cars, the common ones listed more than once."""
+    return ["parked_car", "parked_compact", "parked_estate", "parked_car", "parked_compact", "parked_estate", "parked_van"]

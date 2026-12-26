@@ -137,69 +137,57 @@ def reset_terrain_heights(terrain_obj, params: TerrainParams) -> bool:
     return True
 
 
-def flatten_terrain_for_footprints(terrain_obj, params: TerrainParams, footprints_with_target_z, margin=3.0):
-    """Locally flatten the terrain mesh under each (footprint, target_z)
-    pair so a building's flat foundation sits flush on the ground instead
-    of clipping into or floating above sloped terrain.
+def flatten_terrain_for_footprints(terrain_obj, params: TerrainParams, pads, margin=3.0):
+    """Locally flatten the terrain mesh under each (box, target z) pad so a
+    building's flat foundation sits flush on the ground instead of clipping
+    into or floating above sloped terrain. `box` is a utils.polygon.Box.
 
-    `target_z` must be the exact same value the caller used as the
-    building's own base_z (generators/city/buildings.py samples
-    `sample_world_height` at the footprint centroid) - this function only
-    reshapes the *visible mesh* to agree with that already-chosen height,
-    it does not change where anything is placed.
+    The target must be the exact same value the caller used as the
+    building's own base_z - this function only reshapes the *visible mesh*
+    to agree with that already-chosen height, it does not change where
+    anything is placed.
 
-    Blends linearly to the untouched terrain height over `margin` meters
-    outside the footprint's own bounding box, so there's a smooth ramp
-    rather than a cliff at the edge. Only touches the small vertex range
-    each footprint's expanded bounding box maps to on the terrain's
-    regular grid (not a full mesh scan), so this stays cheap even for
-    many buildings on a high-resolution terrain."""
+    Blends to the untouched terrain over `margin` meters around the box, so
+    there's a smooth ramp rather than a cliff at the edge. Neighbours in a
+    row stand at different heights and closer than that: every point goes
+    with the pads around it, the nearest one counting most. Only the grid
+    window around each pad is touched, so this stays cheap for a whole city."""
     import numpy as np
 
+    if not pads:
+        return
     mesh = terrain_obj.data
-    res = params.resolution
-    half = params.world_size / 2.0
-    step = params.world_size / (res - 1)
-
     # One foreach_get/foreach_set round trip instead of a per-vertex RNA
     # `v.co` read + write (which is what made this ~0.2 s for a Metropole).
-    # The buffer stays float32 - the mesh's own precision - so a later
-    # footprint overlapping an earlier one reads exactly the value the
-    # old per-vertex code would have read back from the mesh.
     coords = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
     mesh.vertices.foreach_get("co", coords)
-    coords = coords.reshape(res, res, 3)
-
-    def coord_to_index(value):
-        return (value + half) / step
-
-    for footprint, target_z in footprints_with_target_z:
-        core_min_x = min(p[0] for p in footprint)
-        core_max_x = max(p[0] for p in footprint)
-        core_min_y = min(p[1] for p in footprint)
-        core_max_y = max(p[1] for p in footprint)
-
-        col_lo = max(0, int(coord_to_index(core_min_x - margin)) - 1)
-        col_hi = min(res - 1, int(coord_to_index(core_max_x + margin)) + 1)
-        row_lo = max(0, int(coord_to_index(core_min_y - margin)) - 1)
-        row_hi = min(res - 1, int(coord_to_index(core_max_y + margin)) + 1)
-        if col_hi < col_lo or row_hi < row_lo:
-            continue
-
-        window = coords[row_lo:row_hi + 1, col_lo:col_hi + 1]
-        x = window[..., 0].astype(np.float64)
-        y = window[..., 1].astype(np.float64)
-        z = window[..., 2].astype(np.float64)
-        dx = np.maximum(np.maximum(core_min_x - x, 0.0), x - core_max_x)
-        dy = np.maximum(np.maximum(core_min_y - y, 0.0), y - core_max_y)
-        dist = np.hypot(dx, dy)
-        inside = dist < margin
-        factor = np.ones_like(dist) if margin <= 0.0 else 1.0 - (dist / margin)
-        blended = z * (1.0 - factor) + target_z * factor
-        window[..., 2] = np.where(inside, blended, z).astype(np.float32)
-
+    coords = coords.reshape(params.resolution, params.resolution, 3)
+    coords[..., 2] = pad_heights(coords[..., 2].astype(np.float64), params.world_size, pads, margin)
     mesh.vertices.foreach_set("co", coords.ravel())
     mesh.update()
+
+
+def pad_heights(z, world_size, pads, margin):
+    """The grid `z` (indexed [row, column]) with every pad worked in. Pure numpy, unit-tested."""
+    import numpy as np
+
+    res = len(z)
+    axis = np.linspace(-world_size / 2.0, world_size / 2.0, res)
+    strength, weights, targets = np.zeros_like(z), np.zeros_like(z), np.zeros_like(z)
+    for box, target in pads:
+        reach = box.radius + margin
+        cols = slice(*np.searchsorted(axis, (box.cx - reach, box.cx + reach)))
+        rows = slice(*np.searchsorted(axis, (box.cy - reach, box.cy + reach)))
+        dx, dy = axis[cols][None, :] - box.cx, axis[rows][:, None] - box.cy
+        cos, sin = np.cos(box.angle), np.sin(box.angle)
+        along, across = np.abs(dx * cos + dy * sin) - box.half_x, np.abs(dy * cos - dx * sin) - box.half_y
+        distance = np.hypot(np.maximum(along, 0.0), np.maximum(across, 0.0))
+        factor = np.maximum(1.0 - distance / margin, 0.0) if margin > 0.0 else (distance <= 0.0).astype(np.float64)
+        weight = factor / (distance + 0.02)
+        strength[rows, cols] = np.maximum(strength[rows, cols], factor)
+        weights[rows, cols] += weight
+        targets[rows, cols] += weight * target
+    return np.where(weights > 0.0, z * (1.0 - strength) + targets / np.where(weights > 0.0, weights, 1.0) * strength, z)
 
 
 ROAD_BED_DEPTH = 0.7        # meters the terrain mesh is sunk below the heightfield under the asphalt (3 m road chunks can sit ~0.5 m under the field at a noise peak)
@@ -380,7 +368,7 @@ def write_landscape_attributes(terrain_obj, params: TerrainParams, city_radius: 
     mesh.update()
 
 
-def write_ground_cover_attributes(terrain_obj, params: TerrainParams, segments=(), discs=(), rects=()):
+def write_ground_cover_attributes(terrain_obj, params: TerrainParams, segments=(), discs=(), polygons=()):
     """Store where assets/scatter.py may grow grass: `procgen_maps_cover`
     (density 0..1, from the landscape attributes) and
     `procgen_maps_clearance` (meters to the nearest road, wall or paving,
@@ -401,7 +389,7 @@ def write_ground_cover_attributes(terrain_obj, params: TerrainParams, segments=(
     field, tone, _hedge, forest = (read(name) for name in LANDSCAPE_ATTRIBUTES)
     half = params.world_size / 2.0
     axis = np.linspace(-half, half, params.resolution)
-    clearance = landscape.obstacle_clearance(axis, segments, discs, rects)
+    clearance = landscape.obstacle_clearance(axis, segments, discs, polygons)
     for name, values in (("procgen_maps_cover", landscape.cover_density(field, tone, forest)),
                          ("procgen_maps_clearance", clearance.ravel())):
         attribute = mesh.attributes.get(name) or mesh.attributes.new(name, 'FLOAT', 'POINT')

@@ -58,34 +58,29 @@ def build_interior_framing(building_obj, view_distance=7.0, eye_height=1.5, min_
     window/entrance glass (needs raytracing - see
     _enable_high_quality_rendering in ui/operators.py).
 
-    Every building's entrance is built on the world -Y side of its own
-    footprint regardless of preset or facade (_build_single_building picks
-    `entrance_face = min(side_faces, key=... .y)`), and is itself glass
-    (_add_entrance sets material_index=1, the transmissive window
-    material) - so a camera placed at a fixed offset in -Y from the
-    footprint, at eye height, aimed back at the building, should reliably
-    look straight through the entrance into the interior for *any*
-    building. In practice a naive fixed offset can land past a
-    neighboring building on the far side of a narrow street (block gaps
-    can be under 8m) - a straight-line raycast against the actual scene
-    geometry, backing off in 1m steps until clear (or a floor is hit),
-    guarantees line of sight to the entrance isn't blocked by anything
-    other than the target building itself."""
+    Every building's entrance is in the wall between the two points of its
+    `procgen_maps_front`, given in the object's own space. The camera stands
+    in front of its middle at eye height; if something is in the way there
+    (across a narrow street the neighbour is less than 8 m off), it moves
+    closer in 1 m steps until a ray to the entrance is clear."""
     import bpy
     import mathutils
 
-    corners = [building_obj.matrix_world @ mathutils.Vector(c) for c in building_obj.bound_box]
-    min_x = min(c.x for c in corners)
-    max_x = max(c.x for c in corners)
-    min_y = min(c.y for c in corners)
-    min_z = min(c.z for c in corners)
-    cx = (min_x + max_x) / 2.0
-    target = mathutils.Vector((cx, min_y, min_z + eye_height * 1.05))
+    front = building_obj.get("procgen_maps_front")
+    if front is None:
+        low = [min(corner[i] for corner in building_obj.bound_box) for i in range(3)]
+        front = (low[0], low[1], max(corner[0] for corner in building_obj.bound_box), low[1])
+    ax, ay, bx, by = front
+    matrix = building_obj.matrix_world
+    a, b = matrix @ mathutils.Vector((ax, ay, 0.0)), matrix @ mathutils.Vector((bx, by, 0.0))
+    door, along = (a + b) / 2.0, (b - a).normalized()
+    outward = mathutils.Vector((along.y, -along.x, 0.0))
+    target = door + mathutils.Vector((0.0, 0.0, eye_height * 1.05))
 
     depsgraph = bpy.context.evaluated_depsgraph_get()
     distance = view_distance
     while distance >= min_view_distance:
-        cam_pos = mathutils.Vector((cx, min_y - distance, min_z + eye_height))
+        cam_pos = door + outward * distance + mathutils.Vector((0.0, 0.0, eye_height))
         direction = target - cam_pos
         ray_length = direction.length
         direction.normalize()
@@ -100,11 +95,9 @@ def build_interior_framing(building_obj, view_distance=7.0, eye_height=1.5, min_
     else:
         distance = min_view_distance
 
-    camera_location = (cx, min_y - distance, min_z + eye_height)
-
     return framing_calc.FramingPlan(
-        center=(cx, min_y, min_z + eye_height),
-        camera_location=camera_location,
+        center=tuple(door + mathutils.Vector((0.0, 0.0, eye_height))),
+        camera_location=tuple(door + outward * distance + mathutils.Vector((0.0, 0.0, eye_height))),
         look_at=tuple(target),
         focal_length=22.0,
         clip_end=max(view_distance * 20.0, 500.0),
@@ -268,6 +261,9 @@ def render_interior_view(filepath, resolution=(1920, 1080), samples=DEFAULT_SHOW
     the 4K showcase because it is a single close-up building shot."""
     import bpy
 
+    from . import effects
+
     configure_render_settings(resolution=resolution, samples=samples, device=device)
     bpy.context.scene.render.filepath = filepath
-    bpy.ops.render.render(write_still=True)
+    with effects.weather_hidden():
+        bpy.ops.render.render(write_still=True)

@@ -1,109 +1,149 @@
 """Parks and plazas on the 'park' blocks.
 
 `plan_parks` is pure Python: every park block becomes either a lawn park
-with a cross of paved paths through its centre (benches along the paths,
-trees on the lawn - props.py reads the spec) or, for a share of the
-smaller blocks, a paved plaza. `build_park_surfaces` is the bpy step: one
-mesh object for all paths/plazas, in the sidewalk's paving material
-(materials/road_mat.py reads the same meter-scaled UV map, so the paving
-joints line up with the sidewalks). Plazas are flat pads (the terrain is
-flattened under them like under a building); paths follow the ground in
-short chunks.
+(bent paths from its sides to the middle, a round walk in larger ones,
+benches along them, trees on the lawn - props.py reads the spec) or, for a
+share of the smaller blocks, a paved plaza. `build_park_surfaces` is the
+bpy step: one mesh object for all paths/plazas, in the sidewalk's paving
+material (materials/road_mat.py reads the same meter-scaled UV map, so the
+paving joints line up with the sidewalks). Everything follows the ground
+in short chunks.
 """
 import math
 import random
 from dataclasses import dataclass, field
-from typing import List, Tuple
+from functools import cached_property
+from typing import Dict, List, Tuple
 
-from . import setback
+from ...utils import polygon as poly
+from ...utils.polygon import Point
 from .layout import Block
 
 PARKS_OBJECT_NAME = "ProcgenMaps_Parks"
 PATH_WIDTH = 2.4
 PATH_LIFT = 0.12            # meters above the heightfield, like a road strip
 PLAZA_LIFT = 0.12
+FOUNTAIN_MIN_AREA = 400.0   # sq m; smaller parks get no paved middle
 _PLAZA_CHANCE = 0.3
 _PLAZA_MAX_AREA = 1600.0    # sq m; bigger park blocks always stay green
-_PATH_CHUNK = 4.0
+_WALK_MIN_AREA = 1900.0     # sq m; a round walk needs room
+_CENTER_RADIUS = 4.2
+_PATH_CHUNK = 3.0
 
 
 @dataclass
 class ParkSpec:
-    """One park (path cross + fountain) or plaza (paved) on a block."""
+    """One park (paths + fountain) or plaza (paved) on a block."""
     block_id: int
     kind: str                       # 'park' | 'plaza'
-    center: Tuple[float, float]
-    half_size: Tuple[float, float]  # road-cleared rectangle (setback applied)
-    paths: List[Tuple[float, float, float, float]] = field(default_factory=list)   # (x0, y0, x1, y1) paved rects
+    center: Point
+    polygon: List[Point]            # the land inside the sidewalks
+    paths: List[List[Point]] = field(default_factory=list)      # center lines of the paved paths
+    paved_center: float = 0.0       # radius of the round place in the middle
 
-    @property
-    def rect(self):
-        return (self.center[0] - self.half_size[0], self.center[1] - self.half_size[1],
-                self.center[0] + self.half_size[0], self.center[1] + self.half_size[1])
+    def __post_init__(self):
+        self.bounds = poly.bounds(self.polygon)
 
     def on_paving(self, x: float, y: float, extra: float = 0.0) -> bool:
         """Whether (x, y) lies on the plaza slab or a path (plus `extra`)."""
         if self.kind == "plaza":
-            x0, y0, x1, y1 = self.rect
-            return x0 - extra < x < x1 + extra and y0 - extra < y < y1 + extra
-        return any(x0 - extra < x < x1 + extra and y0 - extra < y < y1 + extra for (x0, y0, x1, y1) in self.paths)
+            return poly.edge_distance(self.polygon, x, y) > -extra
+        if self.paved_center and math.hypot(x - self.center[0], y - self.center[1]) < self.paved_center + extra:
+            return True
+        reach = PATH_WIDTH / 2.0 + extra
+        return any(poly.segment_distance(x, y, *a, *b) < reach for x0, y0, x1, y1, a, b in self._path_pieces
+                   if x0 - reach < x < x1 + reach and y0 - reach < y < y1 + reach)
+
+    @cached_property
+    def _path_pieces(self):
+        """Every straight piece of a path with the box around it."""
+        return [(*poly.bounds((a, b)), a, b) for path in self.paths for a, b in zip(path, path[1:])]
+
+    def inside(self, x: float, y: float, margin: float = 0.0) -> bool:
+        """Whether (x, y) lies on the land, at least `margin` meters from its edge."""
+        x0, y0, x1, y1 = self.bounds
+        if not (x0 + margin < x < x1 - margin and y0 + margin < y < y1 - margin):
+            return False
+        return poly.edge_distance(self.polygon, x, y) > margin
 
 
-def plan_parks(blocks: List[Block], zone_by_block, preset, seed=None, roads=None) -> List[ParkSpec]:
-    """One ParkSpec per park block. Pure Python, deterministic per seed."""
+def plan_parks(blocks: List[Block], zone_by_block: Dict[int, str], preset, seed=None, plazas=()) -> List[ParkSpec]:
+    """A ParkSpec for every block zoned 'park'; blocks listed in `plazas` are always paved. Pure Python, unit-tested."""
     rng = random.Random(f"procgen_maps:parks:{preset.seed if seed is None else seed}")
     specs = []
     for block in blocks:
         if zone_by_block.get(block.id) != "park":
             continue
-        hw, hh = block.half_size
-        if roads:
-            hw, hh = setback.shrink_footprint_for_setback(
-                block.center, block.half_size, setback.roads_near(block.center, block.half_size, roads),
-                min_half_size=1.0)
-        if hw < 3.0 or hh < 3.0:
+        center, area = block.center, block.area
+        plaza = block.id in plazas or (area <= _PLAZA_MAX_AREA and rng.random() < _PLAZA_CHANCE)
+        if plaza or not poly.contains(block.polygon, *center):
+            specs.append(ParkSpec(block.id, "plaza" if plaza else "park", center, block.polygon))
             continue
-        cx, cy = block.center
-        plaza = block.area <= _PLAZA_MAX_AREA and rng.random() < _PLAZA_CHANCE
-        if plaza:
-            specs.append(ParkSpec(block.id, "plaza", (cx, cy), (hw, hh)))
-            continue
-        half_path = PATH_WIDTH / 2.0
-        paths = [(cx - hw, cy - half_path, cx + hw, cy + half_path),
-                 (cx - half_path, cy - hh, cx + half_path, cy + hh)]
-        specs.append(ParkSpec(block.id, "park", (cx, cy), (hw, hh), paths))
+        spec = ParkSpec(block.id, "park", center, block.polygon,
+                        paved_center=_CENTER_RADIUS if area >= FOUNTAIN_MIN_AREA else 0.0)
+        entrances = _entrances(block.polygon, rng, 3 if area < 900.0 else 4 if area < 3000.0 else 5)
+        for entrance in entrances:
+            spec.paths.append(_bent_path(entrance, center, rng))
+        if area >= _WALK_MIN_AREA:
+            walk = poly.inset(block.polygon, [0.24 * math.sqrt(area)] * len(block.polygon))
+            if walk:
+                spec.paths.append(_smooth_loop(walk))
+        specs.append(spec)
     return specs
+
+
+def _entrances(polygon, rng, count):
+    """Points on the outline, evenly spread around it with some play."""
+    outline = poly.Path(list(polygon) + [polygon[0]])
+    start = rng.uniform(0.0, outline.length)
+    return [outline.at((start + outline.length * (k + rng.uniform(-0.12, 0.12)) / count) % outline.length)[:2] for k in range(count)]
+
+
+def _bent_path(a, b, rng):
+    """A gently curved way from a to b."""
+    length = math.dist(a, b)
+    bow = length * rng.uniform(-0.18, 0.18)
+    middle = (a[0] + b[0]) / 2.0 - (b[1] - a[1]) / length * bow, (a[1] + b[1]) / 2.0 + (b[0] - a[0]) / length * bow
+    count = max(2, round(length / _PATH_CHUNK))
+    points = []
+    for k in range(count + 1):
+        t = k / count
+        points.append(tuple((1 - t) ** 2 * p + 2 * t * (1 - t) * m + t * t * q for p, m, q in zip(a, middle, b)))
+    return points
+
+
+def _smooth_loop(polygon, rounds=3):
+    """The outline with its corners cut again and again until it is a smooth, closed line."""
+    points = list(polygon)
+    for _ in range(rounds):
+        points = [tuple(p + (q - p) * t for p, q in zip(a, b)) for a, b in zip(points, points[1:] + points[:1]) for t in (0.25, 0.75)]
+    points = poly.simplify(points, 0.04)
+    return points + points[:1]
 
 
 def bench_spots(spec: ParkSpec, rng: random.Random, count: int) -> List[Tuple[float, float, float]]:
     """(x, y, rotation_z) for benches beside the paths (facing them) or
-    around a plaza's edge. Pure Python."""
+    around a plaza's edge (facing its middle). Pure Python."""
     spots = []
-    cx, cy = spec.center
-    hw, hh = spec.half_size
     if spec.kind == "plaza":
-        for _ in range(count):
-            if rng.random() < 0.5:
-                side = rng.choice((-1.0, 1.0))
-                spots.append((cx + side * (hw - 1.0), cy + rng.uniform(-hh * 0.7, hh * 0.7), math.pi / 2.0 * side))
-            else:
-                side = rng.choice((-1.0, 1.0))
-                spots.append((cx + rng.uniform(-hw * 0.7, hw * 0.7), cy + side * (hh - 1.0), 0.0 if side < 0 else math.pi))
+        edge = poly.inset(spec.polygon, [1.1] * len(spec.polygon))
+        if not edge:
+            return []
+        outline = poly.Path(edge + edge[:1])
+        for k in range(count):
+            x, y, dx, dy = outline.at(outline.length * (k + rng.uniform(0.2, 0.8)) / count)
+            spots.append((x, y, math.atan2(dy, dx)))            # the bench's back is at its -y side
         return spots
     offset = PATH_WIDTH / 2.0 + 0.7
+    if not spec.paths:
+        return []
     for _ in range(count):
-        if rng.random() < 0.5:
-            side = rng.choice((-1.0, 1.0))
-            x = cx + rng.uniform(-hw * 0.8, hw * 0.8)
-            if abs(x - cx) < offset + 1.0:
-                continue
-            spots.append((x, cy + side * offset, 0.0 if side > 0 else math.pi))
-        else:
-            side = rng.choice((-1.0, 1.0))
-            y = cy + rng.uniform(-hh * 0.8, hh * 0.8)
-            if abs(y - cy) < offset + 1.0:
-                continue
-            spots.append((cx + side * offset, y, math.pi / 2.0 if side > 0 else -math.pi / 2.0))
+        path = poly.Path(rng.choice(spec.paths))
+        x, y, dx, dy = path.at(path.length * rng.uniform(0.15, 0.85))
+        side = rng.choice((-1.0, 1.0))
+        x, y = x - dy * side * offset, y + dx * side * offset
+        if spec.inside(x, y, 1.0) and not spec.on_paving(x, y, 0.45):
+            spots.append((x, y, math.atan2(dy, dx) + (math.pi if side > 0.0 else 0.0)))
     return spots
 
 
@@ -114,55 +154,49 @@ def build_park_surfaces(specs: List[ParkSpec], terrain_params=None, collection=N
 
     from .. import terrain as terrain_gen
     from ...materials import road_mat
-    from .streets import _RoadMeshData
+    from .streets import Ribbon, _RoadMeshData
 
     if not specs:
         return []
-
-    def height(x, y):
-        return terrain_gen.sample_world_height(x, y, terrain_params) if terrain_params is not None else 0.0
-
     data = _RoadMeshData()
     no_ends = (road_mat.ROAD_END_SENTINEL, road_mat.ROAD_END_SENTINEL)
+
+    def vert(x, y, lift):
+        return data.add_vert((x, y, lift), (x, y), no_ends)
+
+    def disc(center, rim, lift, rings):
+        """Rings of quads from the rim toward the middle; the rim must be visible from there."""
+        rows = [[vert(center[0] + (x - center[0]) * t, center[1] + (y - center[1]) * t, lift) for x, y in rim]
+                for t in (1.0 - k / rings for k in range(rings))]
+        hub = vert(*center, lift)
+        for outer, inner in zip(rows, rows[1:]):
+            for i in range(len(rim)):
+                j = (i + 1) % len(rim)
+                data.add_face((outer[i], outer[j], inner[j], inner[i]), 1)
+        for i in range(len(rim)):
+            data.add_face((rows[-1][i], rows[-1][(i + 1) % len(rim)], hub), 1)
+
     for spec in specs:
         if spec.kind == "plaza":
-            # A grid of quads that follows the ground (like the paths), so
-            # the benches and rim trees at field height sit on the slab.
-            x0, y0, x1, y1 = spec.rect
-            nx = max(1, int(math.ceil((x1 - x0) / _PATH_CHUNK)))
-            ny = max(1, int(math.ceil((y1 - y0) / _PATH_CHUNK)))
-            grid = []
-            for j in range(ny + 1):
-                y = y0 + (y1 - y0) * j / ny
-                row = []
-                for i in range(nx + 1):
-                    x = x0 + (x1 - x0) * i / nx
-                    row.append(data.add_vert((x, y, height(x, y) + PLAZA_LIFT), (x, y), no_ends))
-                grid.append(row)
-            for j in range(ny):
-                for i in range(nx):
-                    data.add_face((grid[j][i], grid[j][i + 1], grid[j + 1][i + 1], grid[j + 1][i]), 1)
+            path = Ribbon(spec.polygon + spec.polygon[:1])
+            rim = [path.point(along) for along in path.stations(0.0, path.length)[:-1]]
+            size = max(math.dist(spec.center, p) for p in rim)
+            disc(spec.center, rim, PLAZA_LIFT, max(1, round(size / _PATH_CHUNK)))
             continue
-        for (x0, y0, x1, y1) in spec.paths:
-            along_x = (x1 - x0) >= (y1 - y0)
-            length = (x1 - x0) if along_x else (y1 - y0)
-            chunks = max(1, int(math.ceil(length / _PATH_CHUNK)))
-            rows = []
-            for k in range(chunks + 1):
-                t = k / chunks
-                if along_x:
-                    x = x0 + (x1 - x0) * t
-                    pair = ((x, y0), (x, y1))
-                else:
-                    y = y0 + (y1 - y0) * t
-                    pair = ((x0, y), (x1, y))
-                rows.append(tuple(data.add_vert((px, py, height(px, py) + PATH_LIFT), (px, py), no_ends)
-                                  for (px, py) in pair))
-            for k in range(chunks):
-                (a0, b0), (a1, b1) = rows[k], rows[k + 1]
-                # Counter-clockwise from above either way (normal up).
-                data.add_face((a0, a1, b1, b0) if along_x else (a0, b0, b1, a1), 1)
+        # Where paths cross, the later one lies a few millimeters higher: no flickering.
+        for index, points in enumerate(spec.paths):
+            path = Ribbon(points)
+            rows = [tuple(vert(*path.point(along, side * PATH_WIDTH / 2.0), PATH_LIFT + 0.004 * index) for side in (1.0, -1.0))
+                    for along in path.stations(0.0, path.length)]
+            for (l0, r0), (l1, r1) in zip(rows, rows[1:]):
+                data.add_face((l0, r0, r1, l1), 1)
+        if spec.paved_center:
+            rim = [(spec.center[0] + spec.paved_center * math.cos(math.tau * k / 24), spec.center[1] + spec.paved_center * math.sin(math.tau * k / 24))
+                   for k in range(24)]
+            disc(spec.center, rim, PATH_LIFT + 0.004 * len(spec.paths), 2)
 
+    if terrain_params is not None:
+        data.drape(lambda x, y: terrain_gen.sample_world_height(x, y, terrain_params))
     mesh = data.to_mesh(PARKS_OBJECT_NAME, (road_mat.get_or_create_sidewalk_material(),
                                             road_mat.get_or_create_sidewalk_material()))
     obj = bpy.data.objects.new(PARKS_OBJECT_NAME, mesh)

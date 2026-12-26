@@ -44,6 +44,7 @@ class GameExportOptions:
     lods: bool = True
     walkable: bool = True
     lights: bool = True
+    animations: bool = True      # the moving cars' keyframes, one looping clip per car
     materials: bool = True       # textured glTF materials instead of the (unexportable) node trees
 
 
@@ -181,13 +182,15 @@ def export_game_gltf(filepath: str, options: GameExportOptions = GameExportOptio
     import bpy
 
     from ..assets import scatter
+    from ..generators.city import traffic
     from ..rendering import stage
     from . import game_materials
 
     surgery = _Surgery()
     summary = {"collision": 0, "lods": 0, "walkable": 0, "roots": 0, "materials": 0}
-    helpers = stage.hidden()     # reflection probes, fog and the sun are not part of the map
-    helpers.__enter__()
+    helpers = [stage.hidden(), traffic.without_beams()]     # probes, fog, smoke and the sun are not part of the map
+    for helper in helpers:
+        helper.__enter__()
     try:
         created, unlinked, built = scatter.expand()     # engines need real instances, not Geometry Nodes
         surgery.created_objects += created
@@ -197,13 +200,16 @@ def export_game_gltf(filepath: str, options: GameExportOptions = GameExportOptio
         if options.materials:
             summary["materials"] = game_materials.install(surgery, _exported_geometry())
         kwargs = dict(filepath=filepath, export_format='GLB', export_apply=True, use_selection=False,
-                      export_extras=True, export_lights=options.lights)
+                      export_extras=True, export_lights=options.lights,
+                      # One clip per car from its own keyframes; sampling every frame of every car took minutes.
+                      export_animations=options.animations, export_force_sampling=False)
         declared = bpy.ops.export_scene.gltf.get_rna_type().properties.keys()
         kwargs = {key: value for key, value in kwargs.items() if key in declared}
         bpy.ops.export_scene.gltf(**kwargs)
     finally:
         surgery.restore()
-        helpers.__exit__(None, None, None)
+        for helper in reversed(helpers):
+            helper.__exit__(None, None, None)
     return summary
 
 
@@ -228,6 +234,7 @@ def _build_hierarchy(surgery: _Surgery, options: GameExportOptions, summary: Dic
 
     from ..generators import terrain as terrain_gen
     from ..generators.city import CITY_ROOT_COLLECTION_NAME
+    from ..rendering import effects
     from ..generators.dungeon import DUNGEON_ROOT_COLLECTION_NAME
 
     scene = bpy.context.scene
@@ -300,6 +307,14 @@ def _build_hierarchy(surgery: _Surgery, options: GameExportOptions, summary: Dic
                     _add_instance_collider(surgery, obj, collision_root, options, summary)
         if options.lods:
             _add_prop_lods(surgery, city_coll, summary)
+        vents = effects.world_vents()
+        if vents:
+            effects_root = empty("Effects", city_root)      # where the engine puts its own smoke
+            for number, (x, y, z, size) in enumerate(vents):
+                marker = empty(f"VFX_Smoke_{number:03d}", effects_root)
+                marker.location, marker.empty_display_size = (x, y, z), size
+                marker["smoke_size"] = size
+            summary["effects"] = len(vents)
 
     # Dungeon
     dungeon_coll = bpy.data.collections.get(DUNGEON_ROOT_COLLECTION_NAME)
@@ -363,25 +378,29 @@ def _world_bounds(obj):
     return lo, hi
 
 
-def _building_bounds(obj):
-    """Like _world_bounds, but the footprint comes from the plan, not the mesh:
-    a building's eaves, awnings, balconies and gutters stick out past the
-    walls, and a box collider or LOD1 stand-in must not."""
-    lo, hi = _world_bounds(obj)
-    half_x, half_y = obj.get("procgen_maps_half_x"), obj.get("procgen_maps_half_y")
-    if half_x is None or half_y is None:
-        return lo, hi
-    cx, cy = obj.get("procgen_maps_center_x", (lo[0] + hi[0]) / 2.0), obj.get("procgen_maps_center_y", (lo[1] + hi[1]) / 2.0)
-    return [cx - half_x, cy - half_y, lo[2]], [cx + half_x, cy + half_y, hi[2]]
+def _building_boxes(obj):
+    """[(low corner, high corner)] of a building's wings in its own space.
+    They come from the plan, not the mesh: eaves, awnings, balconies and
+    gutters stick out past the walls, and a box collider or LOD1 stand-in
+    must not."""
+    values = list(obj.get("procgen_maps_boxes") or ())
+    if not values:
+        corners = list(obj.bound_box)
+        return [([min(c[i] for c in corners) for i in range(3)], [max(c[i] for c in corners) for i in range(3)])]
+    return [(values[i:i + 3], values[i + 3:i + 6]) for i in range(0, len(values), 6)]
 
 
-def _new_box_object(surgery, name, lo, hi, materials=(), share=None):
-    """A box as an object of its own; boxes with the same `share` key use one mesh."""
+def _new_box_object(surgery, name, boxes, materials=(), share=None):
+    """Boxes [(low corner, high corner)] as one object; objects with the same `share` key use one mesh."""
     import bpy
 
     mesh = surgery.shared_boxes.get(share) if share is not None else None
     if mesh is None:
-        verts, faces = box_corners(lo, hi)
+        verts, faces = [], []
+        for lo, hi in boxes:
+            box_verts, box_faces = box_corners(lo, hi)
+            faces += [tuple(len(verts) + i for i in face) for face in box_faces]
+            verts += box_verts
         mesh = bpy.data.meshes.new(name if share is None else f"{share}_box")
         mesh.from_pydata(verts, [], faces)
         mesh.update(calc_edges=True)
@@ -397,7 +416,7 @@ def _new_box_object(surgery, name, lo, hi, materials=(), share=None):
 
 def _add_building_lod(surgery, building, group, summary):
     """Unity LODGroup layout: `<name>` (empty) with `<name>_LOD0` (the full
-    facade mesh) and `<name>_LOD1` (one box in the facade material, with
+    facade mesh) and `<name>_LOD1` (one box per wing in the facade material, with
     the building's own shading properties so it matches in color)."""
     import bpy
 
@@ -411,9 +430,9 @@ def _add_building_lod(surgery, building, group, summary):
     building.parent = holder
     building.matrix_parent_inverse.identity()
 
-    lo, hi = _building_bounds(building)
     materials = [building.data.materials[0]] if building.data.materials else []
-    lod1 = _new_box_object(surgery, lod_name(base, 1), lo, hi, materials)
+    lod1 = _new_box_object(surgery, lod_name(base, 1), _building_boxes(building), materials)
+    lod1.location, lod1.rotation_euler = building.location, building.rotation_euler
     for key in ("procgen_maps_material_index", "procgen_maps_tint", "procgen_maps_base_z",
                 "procgen_maps_floor_height", "procgen_maps_facade_type"):
         value = building.get(key)
@@ -425,9 +444,9 @@ def _add_building_lod(surgery, building, group, summary):
 
 
 def _add_box_collider(surgery, obj, collision_root, options, summary):
-    lo, hi = _building_bounds(obj)
     base = obj.name[:-5] if obj.name.endswith("_LOD0") else obj.name
-    collider = _new_box_object(surgery, collision_name(base, options.naming), lo, hi)
+    collider = _new_box_object(surgery, collision_name(base, options.naming), _building_boxes(obj))
+    collider.location, collider.rotation_euler = obj.location, obj.rotation_euler
     collider.display_type = 'WIRE'
     import bpy
     bpy.data.collections[EXPORT_ROOT_NAME].objects.link(collider)
@@ -467,7 +486,7 @@ def _add_instance_collider(surgery, empty, collision_root, options, summary):
     if asset_id.startswith("tree"):
         radius = max(0.15, (hi[0] - lo[0]) * 0.08)
         lo[0], lo[1], hi[0], hi[1] = -radius, -radius, radius, radius
-    collider = _new_box_object(surgery, collision_name(empty.name, options.naming), lo, hi, share=asset_id or key)
+    collider = _new_box_object(surgery, collision_name(empty.name, options.naming), [(lo, hi)], share=asset_id or key)
     collider.display_type = 'WIRE'
     collider.matrix_world = empty.matrix_world.copy()
     bpy.data.collections[EXPORT_ROOT_NAME].objects.link(collider)

@@ -15,6 +15,8 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Dict, List, Tuple
 
+from .utils.polygon import BoxIndex
+
 # Two overlapping shapes within this many meters still count as clean -
 # everything placed on the 0.5 m street snap grid is accurate to far
 # better than this, so anything bigger is a real intrusion.
@@ -76,29 +78,6 @@ class ValidationReport:
 
 # --- pure geometry helpers -------------------------------------------------
 
-def _rect_of(footprint) -> Tuple[float, float, float, float]:
-    xs = [p[0] for p in footprint]
-    ys = [p[1] for p in footprint]
-    return (min(xs), min(ys), max(xs), max(ys))
-
-
-def _rects_overlap(a, b, eps=_EPSILON) -> bool:
-    return a[0] < b[2] - eps and b[0] < a[2] - eps and a[1] < b[3] - eps and b[1] < a[3] - eps
-
-
-def _point_in_rect(x, y, rect, eps=_EPSILON) -> bool:
-    return rect[0] + eps < x < rect[2] - eps and rect[1] + eps < y < rect[3] - eps
-
-
-def _point_segment_distance(px, py, ax, ay, bx, by) -> float:
-    dx, dy = bx - ax, by - ay
-    length_sq = dx * dx + dy * dy
-    if length_sq <= 1e-12:
-        return math.hypot(px - ax, py - ay)
-    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / length_sq))
-    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
-
-
 def street_components(graph) -> List[int]:
     """Sizes (node counts) of the street graph's connected components,
     largest first. A clean city has exactly one."""
@@ -125,58 +104,6 @@ def street_components(graph) -> List[int]:
     return sorted(sizes, reverse=True)
 
 
-class _RoadIndex:
-    """Roads bucketed into coarse cells so a point/rect query only visits
-    nearby segments (a Metropole has ~900 road edges and ~5000 props)."""
-
-    def __init__(self, graph, preset, cell=40.0):
-        self.cell = cell
-        self.roads = []
-        self._cells = defaultdict(list)
-        for (a, b, street_class) in graph.edges:
-            width = preset.street_width_arterial if street_class == "arterial" else preset.street_width_local
-            (ax, ay), (bx, by) = graph.nodes[a], graph.nodes[b]
-            index = len(self.roads)
-            self.roads.append((ax, ay, bx, by, width))
-            pad = width / 2.0 + 1.0
-            for cx in range(int(math.floor((min(ax, bx) - pad) / cell)),
-                            int(math.floor((max(ax, bx) + pad) / cell)) + 1):
-                for cy in range(int(math.floor((min(ay, by) - pad) / cell)),
-                                int(math.floor((max(ay, by) + pad) / cell)) + 1):
-                    self._cells[(cx, cy)].append(index)
-
-    def near_point(self, x, y):
-        """Building rects whose expanded bounds contain (x, y) - a spatial pre-filter."""
-        key = (int(math.floor(x / self.cell)), int(math.floor(y / self.cell)))
-        return [self.roads[i] for i in self._cells.get(key, ())]
-
-    def near_rect(self, rect):
-        """Building rects whose expanded bounds overlap the given rect - a spatial pre-filter."""
-        seen = set()
-        for cx in range(int(math.floor(rect[0] / self.cell)), int(math.floor(rect[2] / self.cell)) + 1):
-            for cy in range(int(math.floor(rect[1] / self.cell)), int(math.floor(rect[3] / self.cell)) + 1):
-                seen.update(self._cells.get((cx, cy), ()))
-        return [self.roads[i] for i in seen]
-
-    def depth_into_road(self, x, y) -> float:
-        """How far (meters) the point lies inside the nearest road's asphalt
-        (<= 0 when it is off the road)."""
-        best = -math.inf
-        for (ax, ay, bx, by, width) in self.near_point(x, y):
-            best = max(best, width / 2.0 - _point_segment_distance(x, y, ax, ay, bx, by))
-        return best
-
-
-def _rect_road_overlap(rect, roads) -> float:
-    """Largest intrusion (meters) of any of `roads` into the rectangle."""
-    from .generators.city.setback import rect_segment_distance
-
-    worst = -math.inf
-    for (ax, ay, bx, by, width) in roads:
-        worst = max(worst, width / 2.0 - rect_segment_distance(rect, (ax, ay, bx, by)))
-    return worst
-
-
 # --- the pure-Python validator --------------------------------------------
 
 def validate_city_plan(plan, preset) -> ValidationReport:
@@ -187,40 +114,30 @@ def validate_city_plan(plan, preset) -> ValidationReport:
     across a road or a neighbouring building, and a street graph that is
     not one connected network."""
     from .assets import library
+    from .generators.city.setback import Roads
 
     report = ValidationReport()
     graph = plan.street_graph
-    roads = _RoadIndex(graph, preset)
+    roads = Roads(graph, preset)
 
-    # Buildings vs buildings (sweep over sorted min_x) and vs roads.
-    footprints = [(index, _rect_of(p.footprint), p) for index, p in enumerate(plan.all_building_plans)]
-    report.checked["buildings"] = len(footprints)
-    by_min_x = sorted(footprints, key=lambda item: item[1][0])
-    for i, (index_a, rect_a, plan_a) in enumerate(by_min_x):
-        center = ((rect_a[0] + rect_a[2]) / 2.0, (rect_a[1] + rect_a[3]) / 2.0)
-        for index_b, rect_b, plan_b in by_min_x[i + 1:]:
-            if rect_b[0] >= rect_a[2] - _EPSILON:
-                break
-            if _rects_overlap(rect_a, rect_b):
-                report.add("building_overlap",
-                           f"building {index_a} ({plan_a.facade.key}) overlaps building {index_b} ({plan_b.facade.key})",
-                           center)
-        intrusion = _rect_road_overlap(rect_a, roads.near_rect(rect_a))
-        if intrusion > _EPSILON:
-            report.add("building_on_road",
-                       f"building {index_a} ({plan_a.facade.key}) is {intrusion:.2f} m inside a road", center)
-
-    building_rects = [rect for _, rect, _ in footprints]
-    rect_cells = defaultdict(list)
-    cell = 40.0
-    for rect in building_rects:
-        for cx in range(int(math.floor(rect[0] / cell)), int(math.floor(rect[2] / cell)) + 1):
-            for cy in range(int(math.floor(rect[1] / cell)), int(math.floor(rect[3] / cell)) + 1):
-                rect_cells[(cx, cy)].append(rect)
-
-    def building_rects_near(x, y):
-        """Bucketed building bounding rects for the point / rect lookups above."""
-        return rect_cells.get((int(math.floor(x / cell)), int(math.floor(y / cell))), ())
+    # Buildings vs buildings and vs roads, wing by wing.
+    plans = plan.all_building_plans
+    report.checked["buildings"] = len(plans)
+    walls, owners = BoxIndex(), []
+    for index, building in enumerate(plans):
+        clashes = set()
+        for box in building.boxes:
+            clashes.update(owners[i] for i in walls.near(box.cx, box.cy, box.radius) if walls.boxes[i].overlaps(box, _EPSILON))
+            intrusion = -roads.box_clearance(box)
+            if intrusion > _EPSILON:
+                report.add("building_on_road", f"building {index} ({building.facade.key}) is {intrusion:.2f} m inside a road",
+                           building.center)
+        for other in sorted(clashes):
+            report.add("building_overlap", f"building {index} ({building.facade.key}) overlaps building {other} "
+                                           f"({plans[other].facade.key})", building.center)
+        for box in building.boxes:
+            walls.add(box)
+            owners.append(index)
 
     # Props: inside a building, on the asphalt (cars excepted - they park
     # on it by design), or overlapping another prop.
@@ -231,10 +148,10 @@ def validate_city_plan(plan, preset) -> ValidationReport:
         x, y, _z = placement.location
         asset = library.get_asset(placement.asset_id)
         radius = asset.footprint_radius * placement.scale
-        if any(_point_in_rect(x, y, rect) for rect in building_rects_near(x, y)):
+        if walls.hits(x, y, -_EPSILON):
             report.add("prop_in_building", f"{placement.asset_id} stands inside a building", (x, y))
         if asset.category != "car":
-            depth = roads.depth_into_road(x, y)
+            depth = -roads.clearance(x, y)
             if depth > _EPSILON:
                 report.add("prop_on_road", f"{placement.asset_id} stands {depth:.2f} m onto the asphalt", (x, y))
         key = (int(math.floor(x / prop_cell)), int(math.floor(y / prop_cell)))
@@ -251,25 +168,21 @@ def validate_city_plan(plan, preset) -> ValidationReport:
     report.checked["signs"] = len(plan.sign_placements)
     for placement in plan.sign_placements:
         x, y, _z = placement.location
-        if any(_point_in_rect(x, y, rect) for rect in building_rects_near(x, y)):
+        if walls.hits(x, y, -_EPSILON):
             report.add("sign_in_building", f"{placement.kind} sign stands inside a building", (x, y))
-        depth = roads.depth_into_road(x, y)
+        depth = -roads.clearance(x, y)
         if depth > _EPSILON:
             report.add("sign_on_road", f"{placement.kind} sign stands {depth:.2f} m onto the asphalt", (x, y))
 
-    # Parking lots: across a road, or into a building other than their own.
+    # Parking lots: across a road, or into a building.
     report.checked["parking_lots"] = len(plan.parking_lot_specs)
     for spec in plan.parking_lot_specs:
-        rect = (spec.cx - spec.half_width, spec.cy - spec.half_depth,
-                spec.cx + spec.half_width, spec.cy + spec.half_depth)
-        intrusion = _rect_road_overlap(rect, roads.near_rect(rect))
+        intrusion = -roads.box_clearance(spec.box)
         if intrusion > _EPSILON:
             report.add("parking_on_road",
                        f"parking lot of block {spec.block_id} is {intrusion:.2f} m inside a road", (spec.cx, spec.cy))
-        for _index, other_rect, other_plan in footprints:
-            if other_plan.block_id != spec.block_id and _rects_overlap(rect, other_rect):
-                report.add("parking_in_building",
-                           f"parking lot of block {spec.block_id} overlaps a building", (spec.cx, spec.cy))
+        if any(walls.boxes[i].overlaps(spec.box, _EPSILON) for i in walls.near(spec.cx, spec.cy, spec.box.radius)):
+            report.add("parking_in_building", f"parking lot of block {spec.block_id} overlaps a building", (spec.cx, spec.cy))
 
     # Water: no building, tree, bench or fountain in the river or on its
     # banks (lamps and cars on a bridge deck are fine); at least one bridge.
@@ -278,12 +191,9 @@ def validate_city_plan(plan, preset) -> ValidationReport:
         from .generators.city.water import bridge_edges
 
         report.checked["river_corridors"] = len(river.points) - 1
-        for index, rect, building in footprints:
-            corners = ((rect[0], rect[1]), (rect[2], rect[1]), (rect[2], rect[3]), (rect[0], rect[3]),
-                       ((rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0))
-            if any(river.contains(x, y) for x, y in corners):
-                report.add("building_in_water", f"building {index} ({building.facade.key}) stands in the river",
-                           corners[4])
+        for index, building in enumerate(plans):
+            if any(river.contains(x, y) for box in building.boxes for x, y in [*box.corners, (box.cx, box.cy)]):
+                report.add("building_in_water", f"building {index} ({building.facade.key}) stands in the river", building.center)
         for placement in plan.prop_placements:
             x, y, _z = placement.location
             if library.get_asset(placement.asset_id).category in ("lamp", "car"):
@@ -298,7 +208,7 @@ def validate_city_plan(plan, preset) -> ValidationReport:
             report.add("river_without_bridge", "no street crosses the river")
 
     # Park paths: trees never stand on a path (plaza rims have planted trees).
-    park_paths = [spec for spec in (getattr(plan, "park_specs", None) or []) if spec.kind == "park"]
+    park_paths = [spec for spec in plan.park_specs if spec.kind == "park"]
     if park_paths:
         report.checked["parks"] = len(park_paths)
         for placement in plan.prop_placements:
@@ -348,17 +258,10 @@ def validate_scene(terrain_params=None, report: ValidationReport = None) -> Vali
                     continue   # placed on floors/roofs, not on the ground
                 props.append((obj.name, *obj.location))
             elif obj.get("procgen_maps_facade_type") is not None and obj.get("procgen_maps_base_z") is not None:
-                if obj.get("procgen_maps_center_x") is not None:
-                    cx, cy = float(obj["procgen_maps_center_x"]), float(obj["procgen_maps_center_y"])
-                else:
-                    # Older meshes: the bounding box centre (no balconies/awnings then).
-                    xs = [v.co.x for v in obj.data.vertices]
-                    ys = [v.co.y for v in obj.data.vertices]
-                    cx, cy = (min(xs) + max(xs)) / 2.0, (min(ys) + max(ys)) / 2.0
-                expected = terrain_gen.sample_world_height(cx, cy, terrain_params)
+                expected = terrain_gen.sample_world_height(obj.location.x, obj.location.y, terrain_params)
                 checked += 1
-                _check_height(report, obj, expected, tolerance=0.05, actual=float(obj["procgen_maps_base_z"]))
-            elif obj.get("procgen_maps_street_class") is not None:
+                _check_height(report, obj, expected, tolerance=0.05)
+            elif obj.get("procgen_maps_street_class") is not None and obj.type == 'MESH':       # not the editable curves
                 checked += 1
                 worst = 0.0
                 for vertex in obj.data.vertices:
@@ -447,9 +350,8 @@ def terrain_above_roads(tolerance=0.005):
     return above, int(len(candidates))
 
 
-def _check_height(report, obj, expected, tolerance, actual=None):
-    z = obj.location.z if actual is None else actual
-    _check_ground(report, obj.name, obj.location.x, obj.location.y, z, expected, tolerance)
+def _check_height(report, obj, expected, tolerance):
+    _check_ground(report, obj.name, *obj.location, expected, tolerance)
 
 
 def _check_props(report, props, terrain_params, tolerance=0.3):
@@ -494,7 +396,7 @@ def orphan_datablocks() -> Dict[str, List[str]]:
     import bpy
 
     result: Dict[str, List[str]] = {}
-    for attr in ("meshes", "materials", "lights", "curves", "node_groups", "collections"):
+    for attr in ("meshes", "materials", "lights", "curves", "node_groups", "collections", "actions"):
         names = [block.name for block in getattr(bpy.data, attr)
                  if block.users == 0 and not block.use_fake_user
                  and _is_procgen_datablock(block.name)

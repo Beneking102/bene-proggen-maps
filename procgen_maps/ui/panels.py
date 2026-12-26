@@ -54,6 +54,9 @@ class PROCGEN_PT_generate_panel(_ProcgenPanel, bpy.types.Panel):
         row.prop(settings, "enable_cars", toggle=True)
         row.prop(settings, "enable_water", toggle=True)
 
+        row = col.row(align=True)
+        row.prop(settings, "enable_outskirts", toggle=True)
+
         col = layout.column(align=True)
         col.operator("procgen_maps.generate_terrain", icon='MESH_GRID')
         col.operator("procgen_maps.generate_city", icon='HOME')
@@ -67,6 +70,35 @@ class PROCGEN_PT_generate_panel(_ProcgenPanel, bpy.types.Panel):
 
         layout.separator()
         layout.prop(settings, "night_mode", toggle=True, icon='LIGHT')
+
+
+class PROCGEN_PT_shape_panel(_ProcgenPanel, bpy.types.Panel):
+    bl_label = "City Shape"
+    bl_idname = "PROCGEN_PT_shape_panel"
+    bl_parent_id = "PROCGEN_PT_main_panel"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        layout = self.layout
+        settings = context.scene.procgen_maps
+        custom = settings.layout_mode == "custom"
+
+        layout.prop(settings, "layout_mode")
+        col = layout.column(align=True)
+        col.enabled = not custom
+        col.prop(settings, "city_radius")
+        col.prop(settings, "block_size")
+        col.prop(settings, "curvature", slider=True)
+        col = layout.column(align=True)
+        col.prop(settings, "lot_width")
+        col.prop(settings, "openness", slider=True)
+        col.prop(settings, "density", slider=True)
+        col.prop(settings, "height_scale", slider=True)
+        col.prop(settings, "traffic", slider=True)
+        col = layout.column(align=True)
+        col.operator("procgen_maps.edit_streets", icon='CURVE_DATA')
+        if custom:
+            col.label(text="Edit the curves, then Generate All", icon='INFO')
 
 
 class PROCGEN_PT_lighting_panel(_ProcgenPanel, bpy.types.Panel):
@@ -151,6 +183,39 @@ class PROCGEN_PT_graphics_panel(_ProcgenPanel, bpy.types.Panel):
         col.prop(settings, "vignette", slider=True)
 
 
+class PROCGEN_PT_animation_panel(_ProcgenPanel, bpy.types.Panel):
+    bl_label = "Weather & Animation"
+    bl_idname = "PROCGEN_PT_animation_panel"
+    bl_parent_id = "PROCGEN_PT_main_panel"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        layout = self.layout
+        settings = context.scene.procgen_maps
+        col = layout.column(align=True)
+        col.row(align=True).prop(settings, "weather", expand=True)
+        row = col.row(align=True)
+        row.enabled = settings.weather != "CLEAR"
+        row.prop(settings, "weather_strength", slider=True)
+        col.prop(settings, "clouds", slider=True)
+        col.prop(settings, "wetness", slider=True)
+        col.prop(settings, "snow_cover", slider=True)
+        col.prop(settings, "wind", slider=True)
+        layout.row(align=True).prop(settings, "season", expand=True)
+        row = layout.row(align=True)
+        row.prop(settings, "show_smoke", toggle=True)
+        row.prop(settings, "show_birds", toggle=True)
+
+        col = layout.column(align=True)
+        col.label(text="Camera Flight")
+        col.row(align=True).prop(settings, "flight_kind", expand=True)
+        row = col.row(align=True)
+        row.prop(settings, "flight_seconds")
+        row.prop(settings, "flight_samples")
+        col.operator("procgen_maps.create_flight", icon='CAMERA_DATA')
+        col.operator("procgen_maps.render_flight", icon='RENDER_ANIMATION')
+
+
 class PROCGEN_PT_user_presets_panel(_ProcgenPanel, bpy.types.Panel):
     bl_label = "Custom Presets"
     bl_idname = "PROCGEN_PT_user_presets_panel"
@@ -209,6 +274,7 @@ class PROCGEN_PT_export_panel(_ProcgenPanel, bpy.types.Panel):
         row.prop(settings, "export_collision", toggle=True)
         row.prop(settings, "export_lods", toggle=True)
         box.prop(settings, "export_walkable", toggle=True)
+        box.prop(settings, "export_animations", toggle=True)
         box.prop(settings, "export_materials", toggle=True)
         col = layout.column(align=True)
         col.operator("procgen_maps.export_gltf", icon='EXPORT')
@@ -239,8 +305,8 @@ class PROCGEN_PT_validate_panel(_ProcgenPanel, bpy.types.Panel):
         col.label(text=f"Last generate: {settings.stat_generate_seconds:.2f} s")
 
 
-classes = (PROCGEN_PT_main_panel, PROCGEN_PT_generate_panel, PROCGEN_PT_lighting_panel,
-           PROCGEN_PT_graphics_panel,
+classes = (PROCGEN_PT_main_panel, PROCGEN_PT_generate_panel, PROCGEN_PT_shape_panel, PROCGEN_PT_lighting_panel,
+           PROCGEN_PT_graphics_panel, PROCGEN_PT_animation_panel,
            PROCGEN_PT_user_presets_panel, PROCGEN_PT_showcase_panel, PROCGEN_PT_export_panel,
            PROCGEN_PT_validate_panel)
 

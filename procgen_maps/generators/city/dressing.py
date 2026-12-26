@@ -13,16 +13,19 @@ from typing import Dict, List
 import numpy as np
 
 from ...assets import library
+from ...utils import polygon as poly
+from ...utils.polygon import BoxIndex
 from ...utils.spatial import SpatialHashGrid
 from .. import terrain as terrain_gen
 from . import setback
-from .props import PropPlacement, street_prop_trims
+from .lots import Lot
+from .props import PropPlacement, walk_streets
 from .setback import SIDEWALK_WIDTH
-from .streets import CURB_HEIGHT, ROAD_LIFT, node_fan_radii
+from .streets import CURB_HEIGHT, ROAD_LIFT
 
 HEDGE_LENGTH = 2.0
 _HEDGE_INSET = 0.55              # meters from the lot's edge to the middle of a hedge
-_MIN_YARD = 1.9                  # meters between lot edge and wall that a hedge needs
+_MIN_YARD = 1.5                  # meters between the middle of a hedge and a wall
 _BIN_SPACING = 55.0              # meters of street per trash bin
 _HYDRANT_CHANCE = 0.35           # per street
 _CURB_INSET = 0.55               # meters from the curb to bins and hydrants
@@ -35,35 +38,22 @@ _PLANTERS = ("shopfront", "brick_commercial", "mixed_use", "office_block", "glas
              "police_station")
 
 
-def plan_dressing(graph, blocks, zone_by_block: Dict[int, str], preset, seed, building_plans, placements,
+def plan_dressing(graph, lots, zone_by_block: Dict[int, str], preset, seed, building_plans, placements,
                   sign_placements=(), parking_lot_specs=(), river=None, terrain_params=None) -> List[PropPlacement]:
     """The additional placements; `placements` are the ones already planned."""
-    return _Dresser(graph, blocks, zone_by_block, preset, seed, building_plans, placements, sign_placements,
+    return _Dresser(graph, lots, zone_by_block, preset, seed, building_plans, placements, sign_placements,
                     parking_lot_specs, river, terrain_params).run()
 
 
-class _Lot:
-    """The usable part of one block: an axis-aligned rectangle clear of the sidewalks."""
-
-    def __init__(self, center, half_size, roads):
-        self.roads = setback.roads_near(center, half_size, roads)
-        hw, hh = setback.shrink_footprint_for_setback(center, half_size, self.roads, required=SIDEWALK_WIDTH + 0.35,
-                                                      min_half_size=1.0)
-        self.x0, self.x1 = center[0] - hw, center[0] + hw
-        self.y0, self.y1 = center[1] - hh, center[1] + hh
-        self.area = 4.0 * hw * hh
-
-
 class _Dresser:
-    def __init__(self, graph, blocks, zone_by_block, preset, seed, building_plans, placements, sign_placements,
+    def __init__(self, graph, lots, zone_by_block, preset, seed, building_plans, placements, sign_placements,
                  parking_lot_specs, river, terrain_params):
-        self.graph, self.blocks, self.zones, self.preset = graph, blocks, zone_by_block, preset
+        self.graph, self.lots, self.zones, self.preset = graph, lots, zone_by_block, preset
         self.plans, self.river, self.terrain = building_plans, river, terrain_params
         self.density = min(1.5, max(preset.prop_density, 0.05))
         self.rng = random.Random(f"procgen_maps:dressing:{seed}")
-        self.roads = setback.roads_from_graph(graph, preset)
-        self.lots_closed = [(s.cx - s.half_width, s.cy - s.half_depth, s.cx + s.half_width, s.cy + s.half_depth)
-                            for s in parking_lot_specs or ()]
+        self.roads = setback.Roads(graph, preset)
+        self.closed = BoxIndex([box for plan in building_plans for box in plan.boxes] + [spec.box for spec in parking_lot_specs or ()])
         self.grid = SpatialHashGrid(cell_size=4.0)
         for placement in placements:
             asset = library.get_asset(placement.asset_id)
@@ -74,49 +64,47 @@ class _Dresser:
         self.lifts: List[float] = []          # per placement: meters above the terrain
 
     def run(self):
-        by_block = {plan.block_id: plan for plan in self.plans}
-        for block in self.blocks:
-            if self.zones.get(block.id) == "park":
+        by_lot = {plan.uid: plan for plan in self.plans}
+        for lot in self.lots:
+            if self.zones.get(lot.block_id) == "park":
                 continue
-            lot = _Lot(block.center, block.half_size, self.roads)
-            plan = by_block.pop(block.id, None)
+            plan = by_lot.pop(lot.id, None)
             if plan is None:
                 self._empty_lot(lot)
             else:
                 self._built_lot(lot, plan)
-        for plan in by_block.values():              # houses outside the street grid
-            x0, y0, x1, y1 = _bounds(plan)
-            self._built_lot(_Lot(((x0 + x1) / 2.0, (y0 + y1) / 2.0), ((x1 - x0) / 2.0 + 5.0, (y1 - y0) / 2.0 + 5.0),
-                                 self.roads), plan)
+        for plan in by_lot.values():              # houses outside the street grid get a lot of their own
+            box = poly.Box(*plan.center, 0.0, 0.0, plan.angle)
+            x0, y0, x1, y1 = plan.extent
+            corners = [box.world(x, y) for x, y in ((x0 - 4.0, y0 - 1.5), (x1 + 4.0, y0 - 1.5), (x1 + 4.0, y1 + 7.0), (x0 - 4.0, y1 + 7.0))]
+            self._built_lot(Lot(plan.uid, plan.block_id, corners, [corners[:2]]), plan)
         self._streets()
         self._settle()
         return self.result
 
     # -- placing --
 
-    def _put(self, asset_id, x, y, rotation=0.0, scale=1.0, lift=0.0, clearance=None, roads=None):
-        """Place unless something is in the way. `clearance`: meters to keep from every road edge."""
+    def _put(self, asset_id, x, y, rotation=0.0, scale=1.0, lift=0.0):
+        """Place unless something is in the way."""
         radius = library.get_asset(asset_id).footprint_radius * scale
-        if self.grid.has_collision(x, y, radius):
-            return False
-        if any(x0 - radius < x < x1 + radius and y0 - radius < y < y1 + radius for x0, y0, x1, y1 in self.lots_closed):
+        if self.grid.has_collision(x, y, radius) or self.closed.hits(x, y, radius):
             return False
         if self.river is not None and self.river.contains(x, y, self.river.bank_margin + radius):
             return False
-        if clearance is not None and setback.road_clearance((x, y, x, y), roads) < clearance:
+        if self.roads.clearance(x, y) < 0.3:
             return False
         self.grid.insert(0, x, y, radius)
         self.result.append(PropPlacement(asset_id, (x, y, 0.0), rotation, scale))
         self.lifts.append(lift)
         return True
 
-    def _in_lot(self, lot, asset_id, x, y, rotation=0.0, scale=1.0, plan=None, clearance=SIDEWALK_WIDTH + 0.3):
-        if plan is not None:
-            radius = library.get_asset(asset_id).footprint_radius * scale
-            x0, y0, x1, y1 = _bounds(plan)
-            if math.hypot(max(x0 - x, 0.0, x - x1), max(y0 - y, 0.0, y - y1)) < radius:
-                return False
-        return self._put(asset_id, x, y, rotation, scale, clearance=clearance, roads=lot.roads)
+    def _in_lot(self, lot, asset_id, x, y, rotation=0.0, scale=1.0, margin=0.3):
+        """Place at least `margin` meters inside the lot."""
+        if poly.edge_distance(lot.polygon, x, y) < margin:
+            return False
+        if lot.id >= 100000 and self.roads.clearance(x, y) < SIDEWALK_WIDTH:
+            return False                          # a house out in the country: its lot is only a guess
+        return self._put(asset_id, x, y, rotation, scale)
 
     def _settle(self):
         """Planned heights on the smooth height field; generate_city moves
@@ -131,37 +119,46 @@ class _Dresser:
     # -- lots --
 
     def _hedges(self, lot, plan=None, gap=3.2):
-        """A hedge around the lot with an entrance in the front; only where the yard is deep enough."""
-        x0, y0, x1, y1 = lot.x0 + _HEDGE_INSET, lot.y0 + _HEDGE_INSET, lot.x1 - _HEDGE_INSET, lot.y1 - _HEDGE_INSET
+        """A hedge along the lot's boundary, with an entrance toward the street, wherever the yard is deep enough."""
+        line = poly.inset(lot.polygon, [_HEDGE_INSET] * len(lot.polygon))
+        if not line:
+            return
+        entrance = None
         if plan is not None:
-            bx0, by0, bx1, by1 = _bounds(plan)
-            yards = (by0 - lot.y0, lot.x1 - bx1, lot.y1 - by1, bx0 - lot.x0)
-        else:
-            yards = (99.0,) * 4
-        sides = (((x0, y0), (x1, y0)), ((x1, y0), (x1, y1)), ((x1, y1), (x0, y1)), ((x0, y1), (x0, y0)))
-        for index, (((ax, ay), (bx, by)), yard) in enumerate(zip(sides, yards)):
+            (ax, ay), (bx, by) = plan.front
+            entrance = plan.frame.world((ax + bx) / 2.0, (ay + by) / 2.0)
+        elif lot.fronts:
+            entrance = poly.Path(lot.fronts[0]).at(poly.path_length(lot.fronts[0]) / 2.0)[:2]
+        outline = poly.Path(line + line[:1])
+        if entrance is not None:                  # the gap lies where the boundary is closest to the door
+            door = min((outline.length * k / 200.0 for k in range(200)), key=lambda at: math.dist(outline.at(at)[:2], entrance))
+        for (ax, ay), (bx, by), start in zip(line, line[1:] + line[:1], outline.starts):
             length = math.hypot(bx - ax, by - ay)
-            if yard < _MIN_YARD or length < 3.0 * HEDGE_LENGTH:
+            count = int((length - 0.4) / HEDGE_LENGTH)
+            if count < 1:
                 continue
             dx, dy = (bx - ax) / length, (by - ay) / length
-            count = int((length - 0.7) / HEDGE_LENGTH)
-            start = (length - count * HEDGE_LENGTH) / 2.0
+            first = (length - count * HEDGE_LENGTH) / 2.0
             for i in range(count):
-                along = start + (i + 0.5) * HEDGE_LENGTH
-                if index == 0 and abs(along - length / 2.0) < gap / 2.0 + HEDGE_LENGTH * 0.4:
+                along = first + (i + 0.5) * HEDGE_LENGTH
+                if entrance is not None and abs(math.remainder(start + along - door, outline.length)) < gap / 2.0 + HEDGE_LENGTH * 0.4:
                     continue
-                self._in_lot(lot, "hedge", ax + dx * along, ay + dy * along, math.atan2(dy, dx), plan=plan)
+                x, y = ax + dx * along, ay + dy * along
+                if self.closed.hits(x, y, _MIN_YARD):
+                    continue
+                self._in_lot(lot, "hedge", x, y, math.atan2(dy, dx))
 
-    def _scatter(self, lot, assets, count, scales, plan=None, margin=1.4):
+    def _scatter(self, lot, assets, count, scales, margin=1.4):
         rng = self.rng
-        for _ in range(count * 2):
+        x0, y0, x1, y1 = poly.bounds(lot.polygon)
+        for _ in range(count * 3):
             if count <= 0:
                 break
-            x, y = rng.uniform(lot.x0 + margin, lot.x1 - margin), rng.uniform(lot.y0 + margin, lot.y1 - margin)
-            count -= self._in_lot(lot, rng.choice(assets), x, y, rng.uniform(0.0, math.tau), rng.uniform(*scales), plan)
+            x, y = rng.uniform(x0, x1), rng.uniform(y0, y1)
+            count -= self._in_lot(lot, rng.choice(assets), x, y, rng.uniform(0.0, math.tau), rng.uniform(*scales), margin)
 
     def _empty_lot(self, lot):
-        """An unbuilt block becomes a grove, a garden with benches or a meadow with shrubs."""
+        """An unbuilt lot becomes a grove, a garden with benches or a meadow with shrubs."""
         if lot.area < 40.0:
             return
         rng, trees = self.rng, library.tree_asset_ids()
@@ -169,10 +166,10 @@ class _Dresser:
         size = lot.area * self.density
         if kind == "garden":
             self._hedges(lot)
-            cx, cy = (lot.x0 + lot.x1) / 2.0, (lot.y0 + lot.y1) / 2.0
+            box = poly.smallest_box(lot.polygon)
             for side in (-1.0, 1.0):
                 # The bench's back is at its -Y side: it looks toward the middle.
-                self._in_lot(lot, "bench", cx, cy + side * min(3.0, (lot.y1 - lot.y0) * 0.2), 0.0 if side < 0 else math.pi)
+                self._in_lot(lot, "bench", *box.world(0.0, side * min(3.0, box.half_y * 0.4)), box.angle + (0.0 if side < 0 else math.pi))
             self._scatter(lot, trees, min(5, int(size * 0.010) + 2), (0.9, 1.25), margin=2.6)
             self._scatter(lot, ["bush"], min(8, int(size * 0.010) + 2), (0.7, 1.1), margin=2.0)
         elif kind == "grove":
@@ -184,52 +181,43 @@ class _Dresser:
 
     def _built_lot(self, lot, plan):
         """Yard around a house, planters and bikes in front of the entrance."""
-        rng, key = self.rng, plan.facade.key
-        x0, y0, x1, y1 = _bounds(plan)
-        if key in _RESIDENTIAL:
+        rng, key, frame = self.rng, plan.facade.key, plan.frame
+        x0, y0, x1, y1 = plan.extent
+
+        def beside(asset_id, x, y, scale=1.0, margin=0.3):
+            """Place at a point given in the building's own coordinates."""
+            return self._in_lot(lot, asset_id, *frame.world(x, y), plan.angle, scale, margin)
+
+        if key in _RESIDENTIAL or key == "church":
             if rng.random() < 0.65:
                 self._hedges(lot, plan)
-            self._scatter(lot, library.tree_asset_ids(), rng.randint(0, 3), (0.8, 1.2), plan)
-        for x, y, rotation in ((x0 - 0.95, y0, 0.0), (x1 + 0.95, y0, 0.0), (x0 - 0.95, y1, 0.0), (x1 + 0.95, y1, 0.0)):
-            for _ in range(rng.randint(0, 2)):          # shrubs along the side walls, from the corners inward
-                y += 1.7 if y < (y0 + y1) / 2.0 else -1.7
-                self._in_lot(lot, "bush", x, y, rng.uniform(0.0, math.tau), rng.uniform(0.75, 1.0), plan)
-        middle, front = (x0 + x1) / 2.0, y0
-        near = SIDEWALK_WIDTH * 0.45                    # these may stand at the inner edge of the sidewalk
-        if key in _PLANTERS:
+            yard = max(0.0, lot.area - sum(4.0 * box.half_x * box.half_y for box in plan.boxes))
+            self._scatter(lot, library.tree_asset_ids(), min(8, rng.randint(0, 3) + int(yard * 0.006)), (0.8, 1.2))
+            self._scatter(lot, ["bush"], min(6, int(yard * 0.008)), (0.6, 1.0))
+        for x, y, way in ((x0 - 0.95, y0, 1.7), (x1 + 0.95, y0, 1.7), (x0 - 0.95, y1, -1.7), (x1 + 0.95, y1, -1.7)):
+            for k in range(rng.randint(0, 2)):          # shrubs along the side walls, from the corners inward
+                beside("bush", x, y + way * (k + 1), rng.uniform(0.75, 1.0))
+        (ax, front), (bx, _by) = plan.front
+        middle = (ax + bx) / 2.0
+        if key in _PLANTERS:                            # these may stand right at the sidewalk
             for side in (-1.0, 1.0):
-                self._in_lot(lot, "planter", middle + side * 2.1, front - 0.65, 0.0, 1.0, plan, near)
-        if key in _BIKES and x1 - x0 > 9.0 and rng.random() < 0.7:
-            self._in_lot(lot, "bike_rack", middle + rng.choice((-1.0, 1.0)) * (x1 - x0) * 0.32, front - 1.3, 0.0, 1.0, plan, near)
+                beside("planter", middle + side * 2.1, front - 0.65, 1.0, -0.9)
+        if key in _BIKES and bx - ax > 9.0 and rng.random() < 0.7:
+            beside("bike_rack", middle + rng.choice((-1.0, 1.0)) * (bx - ax) * 0.32, front - 1.3, 1.0, -0.9)
 
     # -- streets --
 
     def _streets(self):
         """Bins next to the lamps, hydrants near the crossings."""
-        graph, preset, rng = self.graph, self.preset, self.rng
-        fans = node_fan_radii(graph, preset)
+        rng = self.rng
         lift = ROAD_LIFT + CURB_HEIGHT
-        for a, b, street_class in graph.edges:
-            if street_class == "country":
-                continue
-            (ax, ay), (bx, by) = graph.nodes[a], graph.nodes[b]
-            length = math.hypot(bx - ax, by - ay)
-            trim_a, trim_b = street_prop_trims(graph, a, b, fans)
-            usable = length - trim_a - trim_b
+        for ribbon, width, trim_a, trim_b, _street in walk_streets(self.graph, self.preset):
+            usable = ribbon.length - trim_a - trim_b
             if usable < 6.0:
                 continue
-            dx, dy = (bx - ax) / length, (by - ay) / length
-            width = preset.street_width_arterial if street_class == "arterial" else preset.street_width_local
             offset = width / 2.0 + _CURB_INSET
-            for i in range(int(usable / _BIN_SPACING * self.density + rng.random())):
-                along = trim_a + rng.uniform(1.0, usable - 1.0)
-                self._put("trash_bin", ax + dx * along - dy * offset, ay + dy * along + dx * offset, 0.0, 1.0, lift)
+            for _ in range(int(usable / _BIN_SPACING * self.density + rng.random())):
+                self._put("trash_bin", *ribbon.point(trim_a + rng.uniform(1.0, usable - 1.0), offset), 0.0, 1.0, lift)
             if rng.random() < _HYDRANT_CHANCE:
-                along = trim_a + 1.5
-                self._put("hydrant", ax + dx * along + dy * offset, ay + dy * along - dx * offset,
-                          math.atan2(dy, dx) + math.pi, 1.0, lift)
-
-
-def _bounds(plan):
-    xs, ys = [p[0] for p in plan.footprint], [p[1] for p in plan.footprint]
-    return min(xs), min(ys), max(xs), max(ys)
+                dx, dy = ribbon.direction(trim_a + 1.5)
+                self._put("hydrant", *ribbon.point(trim_a + 1.5, -offset), math.atan2(dy, dx) + math.pi, 1.0, lift)

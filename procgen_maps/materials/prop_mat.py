@@ -30,6 +30,12 @@ _COLORS = {
     "cover_flower_white": (0.80, 0.80, 0.76, 1.0),
     "cover_flower_yellow": (0.80, 0.55, 0.03, 1.0),
     "cover_stone": (0.24, 0.23, 0.21, 1.0),
+    "car_rim": (0.45, 0.46, 0.48, 1.0),
+    "car_trim": (0.018, 0.018, 0.02, 1.0),
+    "car_light_on": (0.95, 0.93, 0.85, 1.0),
+    "car_taillight_on": (0.55, 0.02, 0.02, 1.0),
+    "car_beam": (0.0, 0.0, 0.0, 1.0),
+    "tree_needles": (0.030, 0.105, 0.040, 1.0),
     "sign_pole": (0.20, 0.20, 0.20, 1.0),
     "sign_board": (0.90, 0.90, 0.85, 1.0),
     "rooftop_unit": (0.55, 0.55, 0.58, 1.0),
@@ -57,6 +63,10 @@ _ROUGHNESS_OVERRIDES = {
     "bike_blue": 0.3,
     "car_tyre": 0.9,
     "car_light": 0.1,
+    "car_light_on": 0.1,
+    "car_taillight_on": 0.15,
+    "car_rim": 0.3,
+    "car_trim": 0.5,
     "car_taillight": 0.15,
     "lamp_head": 0.4,
     "furniture_metal": 0.3,
@@ -75,6 +85,7 @@ _ROUGHNESS_OVERRIDES = {
 # shift range, value/brightness range).
 _PER_INSTANCE_VARIATION = {
     "tree_canopy": (0.045, (0.7, 1.35)),
+    "tree_needles": (0.02, (0.7, 1.3)),
     "bush_leaf": (0.03, (0.75, 1.3)),
     "cover_fern": (0.03, (0.7, 1.3)),
     "cover_stone": (0.02, (0.6, 1.4)),
@@ -114,21 +125,70 @@ _TEXTURES = {
     "cover_stone": ("rock", False, 0.6),
 }
 _WET_KEYS = ("park_path", "parking_asphalt", "parking_line", "bridge")
-_LEAF_KEYS = ("tree_canopy", "bush_leaf", "cover_grass", "cover_fern", "cover_flower_white", "cover_flower_yellow")
+_LEAF_KEYS = ("tree_canopy", "tree_needles", "bush_leaf", "cover_grass", "cover_fern", "cover_flower_white", "cover_flower_yellow")
+
+AUTUMN_NODE_NAME = "ProcgenMaps_Autumn"
+_AUTUMN_PALETTE = ((0.30, 0.035, 0.012, 1.0), (0.46, 0.13, 0.015, 1.0), (0.52, 0.25, 0.025, 1.0), (0.50, 0.36, 0.05, 1.0),
+                   (0.20, 0.20, 0.035, 1.0))
 
 LAMP_GLOW_NODE_NAME = "ProcgenMaps_LampGlow"
 LAMP_GLOW_COLOR = (1.0, 0.72, 0.36, 1.0)
 LAMP_GLOW_PER_WATT = 0.03     # emission of a lamp head per watt of its light
 
 
+CAR_LIGHTS = {"car_light_on": ((1.0, 0.90, 0.72, 1.0), 1.2, 30.0), "car_taillight_on": ((1.0, 0.03, 0.02, 1.0), 0.8, 9.0),
+              "car_beam": ((1.0, 0.90, 0.74, 1.0), 0.0, 0.16)}   # color, by day, by night
+
+
 def set_lamp_glow(strength: float):
     """Emission strength of every street lamp head (0 = off, by day)."""
+    _set_glow("lamp_head", strength)
+
+
+def set_car_lights(night: bool):
+    """Head and tail lights of the driving cars."""
+    for key, (_color, day, dark) in CAR_LIGHTS.items():
+        _set_glow(key, dark if night else day)
+
+
+def _set_glow(key, strength):
     import bpy
 
-    mat = bpy.data.materials.get("ProcgenMaps_Prop_lamp_head")
+    mat = bpy.data.materials.get(f"ProcgenMaps_Prop_{key}")
     node = mat.node_tree.nodes.get(LAMP_GLOW_NODE_NAME) if mat is not None and mat.use_nodes else None
     if node is not None:
         node.outputs[0].default_value = float(strength)
+
+
+def _shape_beam(mat):
+    """The pool of light in front of a car: added to what lies below, fading out ahead and to the sides."""
+    from .node_builder import NodeBuilder
+
+    nb, links = NodeBuilder(mat.node_tree), mat.node_tree.links
+    strength = mat.node_tree.nodes[LAMP_GLOW_NODE_NAME].outputs[0]
+    along, across = nb.uv("ProcgenMaps_Beam")
+    reach = nb.math('MULTIPLY', nb.map_range(along, 0.0, 0.16, 0.0, 1.0), nb.math('POWER', nb.math('SUBTRACT', 1.0, along), 1.7))
+    spread = nb.math('ADD', 0.30, nb.math('MULTIPLY', along, 0.70))
+    side = nb.math('DIVIDE', across, spread)
+    fall = nb.math('EXPONENT', nb.math('MULTIPLY', nb.math('MULTIPLY', side, side), -3.2))
+    light = nb.new("ShaderNodeEmission")
+    light.inputs["Color"].default_value = CAR_LIGHTS["car_beam"][0]
+    links.new(nb.math('MULTIPLY', nb.math('MULTIPLY', reach, fall), strength), light.inputs["Strength"])
+    both = nb.new("ShaderNodeAddShader")
+    links.new(nb.new("ShaderNodeBsdfTransparent").outputs[0], both.inputs[0])
+    links.new(light.outputs[0], both.inputs[1])
+    output = next(n for n in mat.node_tree.nodes if n.bl_idname == "ShaderNodeOutputMaterial")
+    links.new(both.outputs[0], output.inputs["Surface"])
+    if hasattr(mat, "surface_render_method"):
+        mat.surface_render_method = 'BLENDED'
+
+
+def _add_glow(mat, bsdf, color, strength=0.0):
+    glow = mat.node_tree.nodes.new("ShaderNodeValue")
+    glow.name = LAMP_GLOW_NODE_NAME
+    glow.outputs[0].default_value = strength
+    bsdf.inputs["Emission Color"].default_value = color
+    mat.node_tree.links.new(glow.outputs[0], bsdf.inputs["Emission Strength"])
 
 
 def get_or_create_prop_material(key: str):
@@ -152,16 +212,18 @@ def get_or_create_prop_material(key: str):
         bsdf.inputs["Roughness"].default_value = _ROUGHNESS_OVERRIDES.get(key, 0.75)
         if key == "car":
             _add_car_palette(mat, bsdf)
+        elif key == "car_rim":
+            bsdf.inputs["Metallic"].default_value = 0.9
         elif key in _PER_INSTANCE_VARIATION:
             _add_instance_variation(mat, bsdf, color, *_PER_INSTANCE_VARIATION[key])
         elif key == "cover_grass":
             _add_grass_shading(mat, bsdf)
         elif key == "lamp_head":
-            glow = mat.node_tree.nodes.new("ShaderNodeValue")
-            glow.name = LAMP_GLOW_NODE_NAME
-            glow.outputs[0].default_value = 0.0
-            bsdf.inputs["Emission Color"].default_value = LAMP_GLOW_COLOR
-            mat.node_tree.links.new(glow.outputs[0], bsdf.inputs["Emission Strength"])
+            _add_glow(mat, bsdf, LAMP_GLOW_COLOR)
+        elif key in CAR_LIGHTS:
+            _add_glow(mat, bsdf, *CAR_LIGHTS[key][:2])
+            if key == "car_beam":
+                _shape_beam(mat)
         elif key == "water":
             _add_ripples(mat, bsdf)
         if key in _TEXTURES:
@@ -173,7 +235,8 @@ def get_or_create_prop_material(key: str):
             wetness.apply(mat)
         if key in _LEAF_KEYS:
             _add_translucency(mat, bsdf)
-    atmosphere.apply_haze(mat)
+    if key != "car_beam":
+        atmosphere.apply_haze(mat)
     return mat
 
 
@@ -243,12 +306,20 @@ def _add_grass_shading(mat, bsdf):
 def _add_ripples(mat, bsdf):
     """Small wind ripples: enough to break up the reflection, not enough to lose it."""
     from . import pbr
-    from .node_builder import NodeBuilder
+    from .node_builder import NodeBuilder, drive_by_frame
 
     nb = NodeBuilder(mat.node_tree)
     place = pbr.position(mat.node_tree)
-    waves = nb.math('ADD', nb.math('MULTIPLY', nb.noise(place, 0.9, detail=2.0), 0.05),
-                    nb.math('MULTIPLY', nb.noise(place, 5.0, detail=3.0), 0.008))
+
+    def swell(scale, detail, speed):
+        node = nb.new("ShaderNodeTexNoise")
+        node.noise_dimensions = '4D'
+        node.inputs["Scale"].default_value, node.inputs["Detail"].default_value = scale, detail
+        mat.node_tree.links.new(place, node.inputs["Vector"])
+        drive_by_frame(node.inputs["W"], f"frame * {speed}")
+        return node.outputs["Fac"]
+
+    waves = nb.math('ADD', nb.math('MULTIPLY', swell(0.9, 2.0, 0.012), 0.05), nb.math('MULTIPLY', swell(5.0, 3.0, 0.030), 0.008))
     mat.node_tree.links.new(pbr.bump(mat.node_tree, waves, strength=0.5), bsdf.inputs["Normal"])
     bsdf.inputs["IOR"].default_value = 1.33
 
@@ -284,6 +355,33 @@ def _add_instance_variation(mat, bsdf, color, hue_range, value_range):
     links.new(hue.outputs["Result"], hsv.inputs["Hue"])
     links.new(value.outputs["Result"], hsv.inputs["Value"])
     links.new(hsv.outputs["Color"], bsdf.inputs["Base Color"])
+    if mat.name.endswith("tree_canopy"):
+        autumn = nodes.new("ShaderNodeValue")
+        autumn.name = AUTUMN_NODE_NAME
+        autumn.outputs[0].default_value = 0.0
+        palette = nodes.new("ShaderNodeValToRGB")
+        stops = palette.color_ramp.elements
+        stops[0].position, stops[0].color = 0.0, _AUTUMN_PALETTE[0]
+        stops[1].position, stops[1].color = 1.0, _AUTUMN_PALETTE[-1]
+        for index, tone in enumerate(_AUTUMN_PALETTE[1:-1], start=1):
+            stops.new(index / (len(_AUTUMN_PALETTE) - 1)).color = tone
+        links.new(second.outputs[0], palette.inputs["Fac"])
+        turn = nodes.new("ShaderNodeMix")
+        turn.data_type = 'RGBA'
+        links.new(autumn.outputs[0], turn.inputs[0])
+        links.new(hsv.outputs["Color"], turn.inputs[6])
+        links.new(palette.outputs["Color"], turn.inputs[7])
+        links.new(turn.outputs[2], bsdf.inputs["Base Color"])
+
+
+def set_autumn(factor: float):
+    """How far the broad-leaved trees have turned: 0 summer green ... 1 full autumn."""
+    import bpy
+
+    mat = bpy.data.materials.get("ProcgenMaps_Prop_tree_canopy")
+    node = mat.node_tree.nodes.get(AUTUMN_NODE_NAME) if mat is not None and mat.use_nodes else None
+    if node is not None:
+        node.outputs[0].default_value = float(factor)
 
 
 def _add_car_palette(mat, bsdf):

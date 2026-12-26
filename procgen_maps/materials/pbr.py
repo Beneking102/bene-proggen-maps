@@ -30,10 +30,11 @@ AO_WEIGHT = 0.8              # how much of the AO map darkens the color
 DEFAULT_RESOLUTION = 1024
 
 FACTS_PROPERTY = "procgen_maps_texture"
-_pending = {}                # (set, size) -> _compute() result not turned into images yet
-# What a city uses; the rest belongs to interiors and dungeons and is computed on demand.
-CITY_SETS = ("asphalt", "concrete", "paving", "plaster", "brick", "roof_tiles", "gravel", "grass", "rock", "bark",
-             "metal", "wood")
+SIZE_PROPERTY = "procgen_maps_size"         # asking image.size would decode it
+_pending = {}                # (set, size) -> future of a _compute() not turned into images yet
+# What a city uses, first the ones its ground asks for; the rest belongs to dungeons and is computed on demand.
+CITY_SETS = ("grass", "gravel", "rock", "asphalt", "concrete", "paving", "plaster", "brick", "carpet", "ceiling_tiles", "roof_tiles",
+             "bark", "metal", "wood")
 
 _state = {"resolution": DEFAULT_RESOLUTION, "strength": 1.0}
 
@@ -43,7 +44,7 @@ def _image_name(set_name, kind):
 
 
 def _compute(set_name, size):
-    """(color pixels, surface pixels, facts) of a set. numpy only, so it
+    """(color PNG, surface PNG, facts) of a set. numpy only, so it
     may run in a thread. `facts` = average albedo r, g, b, meters, depth."""
     import numpy as np
 
@@ -51,12 +52,13 @@ def _compute(set_name, size):
     color, surface = (np.ones((size, size, 4), dtype=np.float32) for _ in range(2))
     color[..., :3] = pbr_textures.linear_to_srgb(maps.albedo)
     surface[..., 0], surface[..., 1], surface[..., 2] = maps.height, maps.roughness, maps.ao
-    return color, surface, [*(float(c) for c in maps.mean_albedo), maps.meters, maps.depth]
+    return pbr_textures.png_bytes(color), pbr_textures.png_bytes(surface), [*(float(c) for c in maps.mean_albedo), maps.meters, maps.depth]
 
 
 def prepare(set_names):
-    """Compute several missing sets at once on all cores (numpy releases the
-    GIL); the images themselves are then created as the materials ask for them."""
+    """Start computing the missing sets on the other cores (numpy and zlib
+    release the GIL) and return at once; get_or_create_images waits for the
+    one it needs, everything else goes on meanwhile."""
     import os
     from concurrent.futures import ThreadPoolExecutor
 
@@ -66,11 +68,14 @@ def prepare(set_names):
     missing = []
     for set_name in set_names:
         image = bpy.data.images.get(_image_name(set_name, "Surface"))
-        if image is None or image.size[0] != size:
+        if (image is None or image.get(SIZE_PROPERTY) != size) and (set_name, size) not in _pending:
             missing.append(set_name)
-    with ThreadPoolExecutor(max_workers=max(1, min(8, (os.cpu_count() or 2) - 1))) as pool:
-        for set_name, result in zip(missing, pool.map(lambda name: _compute(name, size), missing)):
-            _pending[(set_name, size)] = result
+    if not missing:
+        return
+    pool = ThreadPoolExecutor(max_workers=max(1, min(8, (os.cpu_count() or 2) - 1)))
+    for set_name in missing:
+        _pending[(set_name, size)] = pool.submit(_compute, set_name, size)
+    pool.shutdown(wait=False)
 
 
 def get_or_create_images(set_name: str):
@@ -81,18 +86,18 @@ def get_or_create_images(set_name: str):
     size = _state["resolution"]
     names = (_image_name(set_name, "Color"), _image_name(set_name, "Surface"))
     images = [bpy.data.images.get(name) for name in names]
-    if all(image is not None and image.size[0] == size for image in images):
+    if all(image is not None and image.get(SIZE_PROPERTY) == size for image in images):
         return tuple(images)
 
-    color, surface, facts = _pending.pop((set_name, size), None) or _compute(set_name, size)
+    running = _pending.pop((set_name, size), None)
+    color, surface, facts = running.result() if running is not None else _compute(set_name, size)
     result = []
-    for name, old, colorspace, pixels in zip(names, images, ("sRGB", "Non-Color"), (color, surface)):
+    for name, old, colorspace, png in zip(names, images, ("sRGB", "Non-Color"), (color, surface)):
         image = bpy.data.images.new(name, size, size, alpha=False, float_buffer=False)
         image.colorspace_settings.name = colorspace
-        image[FACTS_PROPERTY] = facts
-        image.pixels.foreach_set(pixels.ravel())
-        image.update()
-        image.pack()
+        image[FACTS_PROPERTY], image[SIZE_PROPERTY] = facts, size
+        image.pack(data=png, data_len=len(png))
+        image.source = 'FILE'                     # Blender decodes it when something shows it
         if old is not None:
             old.user_remap(image)
             bpy.data.images.remove(old)
@@ -106,6 +111,8 @@ def set_resolution(size: int):
     import bpy
 
     _state["resolution"] = int(size)
+    for key in [key for key in _pending if key[1] != int(size)]:
+        del _pending[key]
     present = [name for name in pbr_textures.TEXTURE_SETS if bpy.data.images.get(_image_name(name, "Color")) is not None]
     prepare(present)
     for set_name in present:

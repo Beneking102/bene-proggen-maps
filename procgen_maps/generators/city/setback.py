@@ -1,25 +1,21 @@
-"""Building setback from streets: pure-Python rectangle-vs-road-edge
-clearance, used by buildings.plan_buildings / special_buildings to keep
-every footprint a sidewalk's width away from the nearest road edge.
+"""Distances between buildings and streets.
 
-Before this existed, footprints were only ever a random *fraction* of
-their block, while the roads were laid along the block boundaries with
-their full width - measured over seed 42, the median Metropole building
-had its wall 3.7 m *inside* the road surface (raster blocks touch the
-street centerline; even grid-layout arterials overlap the blocks by
-~1.7 m). It was invisible as long as roads were untextured white planes
-under the buildings, but it leaves no room for the sidewalks/curbs
-streets.py now builds, and it is why cars/lamps sat on the grass.
+The layout already cuts the blocks back to the inner edge of the sidewalk,
+so a building that stays on its lot keeps clear of the road. The helpers
+here check that for turned rectangles and for points, for what stands
+outside the blocks (the village, wild trees) and for the validator.
 
 Everything here is plain math on tuples so it is pytest-covered without
 Blender (see ARCHITECTURE.md's PP/BPY split).
 """
 import math
+from collections import defaultdict
 from typing import Iterable, List, Sequence, Tuple
+
+from ...utils.polygon import Box, bounds
 
 SIDEWALK_WIDTH = 2.0      # meters; must match streets.py's sidewalk strip
 SETBACK_MARGIN = 0.6      # meters of grass/kerb between sidewalk and wall
-MIN_HALF_SIZE = 3.0       # meters; never shrink a footprint below a 6 m x 6 m hut
 
 
 def _point_segment_distance(px, py, ax, ay, bx, by) -> float:
@@ -75,21 +71,18 @@ def rect_segment_distance(rect: Tuple[float, float, float, float],
     return best
 
 
-def road_clearance(rect: Tuple[float, float, float, float],
-                   roads: Iterable[Tuple[float, float, float, float, float]]) -> float:
-    """Minimum over `roads` ((ax, ay, bx, by, width) tuples) of the distance
-    from the rectangle to that road's *edge* (negative when the road
-    surface already overlaps the footprint). +inf without roads."""
+def road_clearance(box: Box, roads: Iterable[Tuple[float, float, float, float, float]]) -> float:
+    """Meters between the box and the nearest road's *edge*, negative when
+    it stands on the asphalt; +inf without roads. `roads` are
+    (ax, ay, bx, by, width) tuples."""
     best = math.inf
-    min_x, min_y, max_x, max_y = rect
+    rect = (-box.half_x, -box.half_y, box.half_x, box.half_y)
+    reach = box.radius
     for (ax, ay, bx, by, width) in roads:
-        # The gap between the bounding boxes is a lower bound, so most roads
-        # of a big city drop out here without the exact test.
-        gap = max((ax if ax < bx else bx) - max_x, min_x - (ax if ax > bx else bx),
-                  (ay if ay < by else by) - max_y, min_y - (ay if ay > by else by))
-        if gap - width / 2.0 >= best:
+        # The gap to the circle around the box is a lower bound: most roads of a big city drop out here.
+        if _point_segment_distance(box.cx, box.cy, ax, ay, bx, by) - reach - width / 2.0 >= best:
             continue
-        best = min(best, rect_segment_distance(rect, (ax, ay, bx, by)) - width / 2.0)
+        best = min(best, rect_segment_distance(rect, (*box.local(ax, ay), *box.local(bx, by))) - width / 2.0)
     return best
 
 
@@ -109,67 +102,6 @@ def points_road_clearance(points, roads):
     return best
 
 
-def shrink_footprint_for_setback(center: Tuple[float, float], half_size: Tuple[float, float],
-                                 roads: Sequence[Tuple[float, float, float, float, float]],
-                                 required: float = SIDEWALK_WIDTH + SETBACK_MARGIN,
-                                 min_half_size: float = MIN_HALF_SIZE,
-                                 max_iterations: int = 12) -> Tuple[float, float]:
-    """Return (half_width, half_height) <= `half_size` such that the
-    centered rectangle keeps at least `required` meters between its walls
-    and every road edge. Each step shrinks *one* axis by the current
-    deficit - whichever axis actually improves the clearance more - so a
-    road along the block's west side pulls the footprint in along x only
-    and leaves its depth alone. Stops when the clearance is met, or when
-    neither axis can improve it any further (a street running through the
-    block, or both axes at `min_half_size`). The roads list should be
-    prefiltered to the block's own neighborhood for speed (see roads_near)."""
-    cx, cy = center
-    hw, hh = half_size
-
-    def clearance_of(half_w, half_h):
-        return road_clearance((cx - half_w, cy - half_h, cx + half_w, cy + half_h), roads)
-
-    current = clearance_of(hw, hh)
-    for _ in range(max_iterations):
-        deficit = required - current
-        if deficit <= 1e-6:
-            break
-        try_w = max(min_half_size, hw - deficit)
-        try_h = max(min_half_size, hh - deficit)
-        gain_w = clearance_of(try_w, hh) - current if try_w < hw else -1.0
-        gain_h = clearance_of(hw, try_h) - current if try_h < hh else -1.0
-        if max(gain_w, gain_h) <= 1e-9:
-            break
-        if gain_w >= gain_h:
-            hw = try_w
-        else:
-            hh = try_h
-        current = clearance_of(hw, hh)
-    return hw, hh
-
-
-def roads_near(center: Tuple[float, float], half_size: Tuple[float, float],
-               roads: Sequence[Tuple[float, float, float, float, float]],
-               reach: float = 30.0) -> List[Tuple[float, float, float, float, float]]:
-    """Prefilter `roads` to those whose bounding box comes within `reach`
-    of the block's own bounding box - a cheap AABB test so a 200-building
-    city doesn't do 200 x 600 exact distance evaluations per iteration."""
-    cx, cy = center
-    hw, hh = half_size
-    min_x, max_x = cx - hw - reach, cx + hw + reach
-    min_y, max_y = cy - hh - reach, cy + hh + reach
-    near = []
-    for road in roads:
-        ax, ay, bx, by, width = road
-        pad = width / 2.0
-        if max(ax, bx) + pad < min_x or min(ax, bx) - pad > max_x:
-            continue
-        if max(ay, by) + pad < min_y or min(ay, by) - pad > max_y:
-            continue
-        near.append(road)
-    return near
-
-
 def roads_from_graph(graph, preset) -> List[Tuple[float, float, float, float, float]]:
     """Flatten a streets.StreetGraph into (ax, ay, bx, by, width) tuples."""
     roads = []
@@ -178,3 +110,36 @@ def roads_from_graph(graph, preset) -> List[Tuple[float, float, float, float, fl
         (ax, ay), (bx, by) = graph.nodes[a], graph.nodes[b]
         roads.append((ax, ay, bx, by, width))
     return roads
+
+
+class Roads:
+    """All roads of a street graph, bucketed into cells so a query only
+    visits the ones nearby (a Metropole has ~900 pieces and ~10,000 props).
+    Clearances are exact up to `REACH` meters; anything farther is reported
+    as some larger number or +inf."""
+
+    REACH = 4.0
+
+    def __init__(self, graph, preset, cell: float = 24.0):
+        self.segments = roads_from_graph(graph, preset)
+        self._cell = cell
+        self._cells = defaultdict(list)
+        for road in self.segments:
+            ax, ay, bx, by, width = road
+            pad = width / 2.0 + self.REACH
+            for key in self._keys(min(ax, bx) - pad, min(ay, by) - pad, max(ax, bx) + pad, max(ay, by) + pad):
+                self._cells[key].append(road)
+
+    def _keys(self, x0, y0, x1, y1):
+        cell = self._cell
+        return [(i, j) for i in range(math.floor(x0 / cell), math.floor(x1 / cell) + 1)
+                for j in range(math.floor(y0 / cell), math.floor(y1 / cell) + 1)]
+
+    def clearance(self, x: float, y: float) -> float:
+        """Meters from the point to the nearest asphalt, negative on it."""
+        near = self._cells.get((math.floor(x / self._cell), math.floor(y / self._cell)), ())
+        return min((_point_segment_distance(x, y, ax, ay, bx, by) - width / 2.0 for ax, ay, bx, by, width in near), default=math.inf)
+
+    def box_clearance(self, box: Box) -> float:
+        """Meters from the box to the nearest asphalt, negative on it."""
+        return road_clearance(box, {road for key in self._keys(*bounds(box.corners)) for road in self._cells.get(key, ())})

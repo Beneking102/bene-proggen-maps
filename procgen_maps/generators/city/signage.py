@@ -6,7 +6,7 @@ intersection" gate via graph.node_degree) and street_class hierarchy
 rather than props.py's density-driven scatter.
 
 At every real intersection, the pair of incident edges most nearly
-opposite each other (see _find_through_pair) is treated as the priority
+opposite each other (see through_pair) is treated as the priority
 "through" route and never gets a stop sign, mirroring how a real minor
 junction works - only the non-through local approaches stop. Any
 intersection with 2+ arterial approaches gets a traffic light instead
@@ -49,9 +49,12 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Dict, List, Tuple
 
+from ...utils.polygon import BoxIndex
 from ...utils.spatial import SpatialHashGrid
 from .buildings import BuildingPlan
-from .props import PropPlacement
+from .layout import street_width
+from .props import PropPlacement, walk_streets
+from .setback import Roads
 from .streets import StreetGraph
 
 SIGNAGE_PREFIX = "ProcgenMaps_Signage"
@@ -66,7 +69,7 @@ _STREET_NAME_SUFFIXES = ("Street", "Avenue", "Boulevard", "Lane", "Road", "Way",
 _SIGNAGE_SEED_OFFSET = 51829  # decorrelates this module's rng stream from special_buildings.py's (+9973)
 
 # A pair of incident edges at a node is treated as one continuous priority
-# "through" route (see _find_through_pair) when their outward directions
+# "through" route (see through_pair) when their outward directions
 # are within this far of exactly opposite (dot product of the two unit
 # direction vectors below this threshold). -1.0 is perfectly opposite;
 # -0.5 allows roughly +-60 degrees of slack for jittered grid geometry.
@@ -115,50 +118,57 @@ def _facing_to_rotation_z(fx: float, fy: float) -> float:
     return math.atan2(fx, -fy)
 
 
-def _build_incident_edges(graph: StreetGraph) -> Dict[int, List[int]]:
-    """node_index -> list of indices into graph.edges touching that node."""
-    incident: Dict[int, List[int]] = defaultdict(list)
-    for i, (a, b, _street_class) in enumerate(graph.edges):
-        incident[a].append(i)
-        incident[b].append(i)
-    return incident
+@dataclass
+class _Approach:
+    """One street as seen from one of its two junctions."""
+    street: int                     # index into graph.streets
+    street_class: str
+    direction: Tuple[float, float]  # unit vector from the junction into the street
+    length: float
+    at: object                      # (meters from the junction, meters to the right of a driver arriving there) -> (x, y)
 
 
-def _find_through_pair(node: int, incident_edge_indices: List[int], graph: StreetGraph):
-    """Return the set of {edge_index, edge_index} for the pair of incident
-    edges whose outward-from-node directions are closest to exactly
-    opposite - treated as one continuous priority route that doesn't stop,
-    the same way a real minor intersection has one street that "keeps
-    going" without a stop sign. Returns an empty set if there are fewer
-    than 2 usable directions or no pair is within
-    _THROUGH_ROUTE_DOT_THRESHOLD of opposite."""
-    node_pos = graph.nodes[node]
-    directions = []
-    for edge_index in incident_edge_indices:
-        a, b, _street_class = graph.edges[edge_index]
-        other = b if a == node else a
-        other_pos = graph.nodes[other]
-        dx = node_pos[0] - other_pos[0]
-        dy = node_pos[1] - other_pos[1]
-        length = math.hypot(dx, dy)
-        if length < 1e-6:
-            continue
-        directions.append((edge_index, dx / length, dy / length))
+def junction_approaches(graph: StreetGraph, preset) -> Dict[int, List[_Approach]]:
+    """Every street end that meets a junction, per junction node."""
+    result = defaultdict(list)
+    for index, (ribbon, _width, _a, _b, street) in enumerate(walk_streets(graph, preset, country=True)):
+        (ax, ay), (bx, by) = ribbon.direction(0.0), ribbon.direction(ribbon.length)
+        # Arriving at the end of the ribbon its right side is right; arriving at its start it is the left one.
+        for node, direction, at in (
+                (street.nodes[0], (ax, ay), lambda back, right, r=ribbon: r.point(back, right)),
+                (street.nodes[-1], (-bx, -by), lambda back, right, r=ribbon: r.point(r.length - back, -right))):
+            if graph.node_degree.get(node, 0) >= 3:
+                result[node].append(_Approach(index, street.street_class, direction, ribbon.length, at))
+    return result
 
-    best_pair = None
-    best_dot = 1.0
+
+def through_pair(directions) -> Tuple[int, int]:
+    """Indices of the two streets that leave a junction closest to opposite
+    directions: one priority route that just goes on. () if none does."""
+    best, best_dot = (), _THROUGH_ROUTE_DOT_THRESHOLD
     for i in range(len(directions)):
         for j in range(i + 1, len(directions)):
-            _, ax1, ay1 = directions[i]
-            _, ax2, ay2 = directions[j]
-            dot = ax1 * ax2 + ay1 * ay2
+            dot = directions[i][0] * directions[j][0] + directions[i][1] * directions[j][1]
             if dot < best_dot:
-                best_dot = dot
-                best_pair = (directions[i][0], directions[j][0])
+                best, best_dot = (i, j), dot
+    return best
 
-    if best_pair is not None and best_dot < _THROUGH_ROUTE_DOT_THRESHOLD:
-        return {best_pair[0], best_pair[1]}
-    return set()
+
+def name_streets(graph: StreetGraph, approaches, rng) -> Dict[int, str]:
+    """One name per arterial street, kept across every junction it runs straight through."""
+    parent = {i: i for i, street in enumerate(graph.streets) if street.street_class == "arterial"}
+
+    def root(i):
+        while parent[i] != i:
+            i = parent[i]
+        return i
+
+    for found in approaches.values():
+        pair = [found[k].street for k in through_pair([a.direction for a in found])]
+        if len(pair) == 2 and all(i in parent for i in pair):
+            parent[max(root(pair[0]), root(pair[1]))] = min(root(pair[0]), root(pair[1]))
+    names = {i: f"{rng.choice(_STREET_NAME_WORDS)} {rng.choice(_STREET_NAME_SUFFIXES)}" for i in parent if parent[i] == i}
+    return {i: names[root(i)] for i in parent}
 
 
 def plan_signage(graph: StreetGraph, preset, seed=None, terrain_params=None,
@@ -166,11 +176,11 @@ def plan_signage(graph: StreetGraph, preset, seed=None, terrain_params=None,
                   prop_placements: List[PropPlacement] = None) -> List[SignPlacement]:
     """Compute collision-free stop/speed-limit/street-name sign placements.
 
-    Driven entirely by the street graph's own edges/node_degree - no
+    Driven entirely by the street graph's own streets/node_degree - no
     block/zone input, unlike plan_props, since none of the three sign
     types are zone-driven. `building_plans`/`prop_placements` are only
-    used to pre-register existing geometry in the collision grid so a
-    sign never lands on top of a building or an already-planned prop."""
+    used so a sign never lands on top of a building or an already-planned
+    prop."""
     from .. import terrain as terrain_gen
     from ...assets import library
 
@@ -178,11 +188,8 @@ def plan_signage(graph: StreetGraph, preset, seed=None, terrain_params=None,
     grid = SpatialHashGrid(cell_size=5.0)
     placements: List[SignPlacement] = []
 
-    for index, plan in enumerate(building_plans or []):
-        cx = sum(p[0] for p in plan.footprint) / len(plan.footprint)
-        cy = sum(p[1] for p in plan.footprint) / len(plan.footprint)
-        radius = max(math.hypot(p[0] - cx, p[1] - cy) for p in plan.footprint)
-        grid.insert(f"building_{index}", cx, cy, radius)
+    roads = Roads(graph, preset)
+    buildings = BoxIndex([box for plan in building_plans or [] for box in plan.boxes])
 
     for index, placement in enumerate(prop_placements or []):
         px, py, _pz = placement.location
@@ -201,134 +208,62 @@ def plan_signage(graph: StreetGraph, preset, seed=None, terrain_params=None,
 
     def try_place(kind, x, y, rotation_z, text=""):
         radius = _SIGN_FOOTPRINT_RADIUS[kind]
-        if grid.has_collision(x, y, radius):
+        if grid.has_collision(x, y, radius) or buildings.hits(x, y, radius):
             return False
+        if roads.clearance(x, y) < 0.15:
+            return False                       # where streets meet at a sharp angle, one's sidewalk is the other's asphalt
         grid.insert(f"{kind}_{len(placements)}", x, y, radius)
         placements.append(SignPlacement(kind, (x, y, height_at(x, y)), rotation_z, text))
         return True
 
-    incident = _build_incident_edges(graph)
+    approaches = junction_approaches(graph, preset)
+    corner = max(preset.street_width_arterial, preset.street_width_local) / 2.0 + 1.5     # behind the crossing street's curb
 
-    # Stop signs: every local approach at a real (degree >= 3) intersection,
-    # except the one pair of edges forming the priority "through" route
-    # (_find_through_pair) - that route never stops, matching how a real
-    # minor junction works, and meaningfully cutting down how many stop
-    # signs cluster at ordinary intersections. An all-arterial intersection
-    # gets a traffic light instead (below), not stop signs.
-    for node, degree in graph.node_degree.items():
-        if degree < 3:
-            continue
-        node_pos = graph.nodes[node]
-        through_pair = _find_through_pair(node, incident[node], graph)
-        for edge_index in incident[node]:
-            if edge_index in through_pair:
+    for found in approaches.values():
+        through = through_pair([approach.direction for approach in found])
+        # Stop signs: every local approach at a real intersection, except the
+        # two streets that form the priority route - that route never stops,
+        # matching how a real minor junction works.
+        for index, approach in enumerate(found):
+            if index in through or approach.street_class != "local":
                 continue
-            a, b, street_class = graph.edges[edge_index]
-            if street_class != "local":
-                continue
-            other = b if a == node else a
-            other_pos = graph.nodes[other]
-            dx, dy = node_pos[0] - other_pos[0], node_pos[1] - other_pos[1]
-            length = math.hypot(dx, dy)
-            if length < 1e-6:
-                continue
-            ax, ay = dx / length, dy / length
-            perp_x, perp_y = -ay, ax
-            half_width = preset.street_width_local / 2.0
-            # Clamped to a fraction of this edge's own length - otherwise a
-            # short edge (a tight jittered block corner, a short cross
-            # street) could push the sign's setback past the edge's other
-            # endpoint entirely, landing it off the street altogether.
-            setback = min(max(preset.street_width_arterial, preset.street_width_local) / 2.0 + 1.5,
-                          length * 0.4)
-            side_offset = half_width + 1.0
-            x = node_pos[0] - ax * setback + perp_x * side_offset
-            y = node_pos[1] - ay * setback + perp_y * side_offset
-            rotation_z = _facing_to_rotation_z(-ax, -ay)  # faces back toward `other`, the oncoming driver
-            try_place("stop", x, y, rotation_z)
+            half = street_width(preset, approach.street_class) / 2.0
+            x, y = approach.at(min(corner, approach.length * 0.6), half + 1.0)
+            try_place("stop", x, y, _facing_to_rotation_z(*approach.direction))       # faces the oncoming driver
 
-    # Traffic lights: any intersection with 2+ arterial incident edges (an
-    # arterial-arterial crossing) gets one instead of relying on stop
-    # signs or nothing - real crossings like this are normally signaled.
-    for node, degree in graph.node_degree.items():
-        if degree < 3:
+    # Traffic lights: any intersection with 2+ arterial streets - real
+    # crossings like this are normally signaled.
+    for found in approaches.values():
+        arterial = [approach for approach in found if approach.street_class == "arterial"]
+        if len(arterial) < 2:
             continue
-        node_pos = graph.nodes[node]
-        arterial_edges = [e for e in incident[node] if graph.edges[e][2] == "arterial"]
-        if len(arterial_edges) < 2:
-            continue
-        a, b, _street_class = graph.edges[arterial_edges[0]]
-        other = b if a == node else a
-        other_pos = graph.nodes[other]
-        dx, dy = node_pos[0] - other_pos[0], node_pos[1] - other_pos[1]
-        length = math.hypot(dx, dy)
-        if length < 1e-6:
-            continue
-        ax, ay = dx / length, dy / length
-        perp_x, perp_y = -ay, ax
-        # On the corner: back along the approach *and* out to its curb.
-        # Offsetting only sideways (as before) walks from the node along
-        # the crossing street's centerline, i.e. the pole stood in the
-        # middle of the crossing arterial's asphalt.
-        setback = min(max(preset.street_width_arterial, preset.street_width_local) / 2.0 + 1.5, length * 0.4)
-        side_offset = preset.street_width_arterial / 2.0 + 1.0
-        x = node_pos[0] - ax * setback + perp_x * side_offset
-        y = node_pos[1] - ay * setback + perp_y * side_offset
-        try_place("traffic_light", x, y, rotation_z=_facing_to_rotation_z(-ax, -ay))
+        approach = arterial[0]
+        x, y = approach.at(min(corner, approach.length * 0.4), preset.street_width_arterial / 2.0 + 1.0)
+        try_place("traffic_light", x, y, _facing_to_rotation_z(*approach.direction))
 
-    # Speed-limit repeater signs: per-edge, independent of prop_density
+    # Speed-limit repeater signs: per street, independent of prop_density
     # (a traffic-logic rule, not a decorative-density knob).
-    for a, b, street_class in graph.edges:
-        start, end = graph.nodes[a], graph.nodes[b]
-        length = math.hypot(end[0] - start[0], end[1] - start[1])
-        if length < _SPEED_SIGN_MIN_EDGE_LENGTH:
+    for ribbon, width, _a, _b, street in walk_streets(graph, preset, country=True):
+        if ribbon.length < _SPEED_SIGN_MIN_EDGE_LENGTH:
             continue
-        dx, dy = (end[0] - start[0]) / length, (end[1] - start[1]) / length
-        perp_x, perp_y = -dy, dx
-        half_width = (preset.street_width_arterial if street_class == "arterial"
-                      else preset.street_width_local) / 2.0
-        side_offset = half_width + 1.0
-        n_signs = max(1, int(length / _SPEED_SIGN_INTERVAL[street_class]))
+        n_signs = max(1, int(ribbon.length / _SPEED_SIGN_INTERVAL[street.street_class]))
         for i in range(n_signs):
-            t = (i + 0.5) / n_signs
-            x = start[0] + dx * length * t + perp_x * side_offset
-            y = start[1] + dy * length * t + perp_y * side_offset
-            rotation_z = _facing_to_rotation_z(dx, dy)  # faces traffic moving start -> end
-            try_place("speed_limit", x, y, rotation_z, text=str(SPEED_LIMIT_KMH[street_class]))
+            along = ribbon.length * (i + 0.5) / n_signs
+            # On the right, facing the traffic that arrives from the street's start.
+            dx, dy = ribbon.direction(along)
+            try_place("speed_limit", *ribbon.point(along, -(width / 2.0 + 1.0)), _facing_to_rotation_z(-dx, -dy),
+                      text=str(SPEED_LIMIT_KMH[street.street_class]))
 
-    # Street-name signs: one name per arterial edge (so both ends agree),
-    # posted at every real intersection the edge touches, on the curb
-    # opposite the stop-sign slot and facing across the road.
-    arterial_edge_names: Dict[int, str] = {}
-    for edge_index, (a, b, street_class) in enumerate(graph.edges):
-        if street_class == "arterial":
-            arterial_edge_names[edge_index] = (f"{rng.choice(_STREET_NAME_WORDS)} "
-                                                f"{rng.choice(_STREET_NAME_SUFFIXES)}")
-
-    for node, degree in graph.node_degree.items():
-        if degree < 3:
-            continue
-        node_pos = graph.nodes[node]
-        for edge_index in incident[node]:
-            a, b, street_class = graph.edges[edge_index]
-            if street_class != "arterial":
+    # Street-name signs at every junction an arterial street touches, on the
+    # curb opposite the stop-sign slot and facing across the road.
+    names = name_streets(graph, approaches, rng)
+    for found in approaches.values():
+        for approach in found:
+            if approach.street not in names:
                 continue
-            other = b if a == node else a
-            other_pos = graph.nodes[other]
-            dx, dy = node_pos[0] - other_pos[0], node_pos[1] - other_pos[1]
-            length = math.hypot(dx, dy)
-            if length < 1e-6:
-                continue
-            ax, ay = dx / length, dy / length
-            perp_x, perp_y = -ay, ax
-            half_width = preset.street_width_arterial / 2.0
-            setback = min(max(preset.street_width_arterial, preset.street_width_local) / 2.0 + 1.5,
-                          length * 0.4)
-            side_offset = half_width + 1.0
-            x = node_pos[0] - ax * setback - perp_x * side_offset   # opposite curb from the stop-sign slot
-            y = node_pos[1] - ay * setback - perp_y * side_offset
-            rotation_z = _facing_to_rotation_z(perp_x, perp_y)      # faces across the road
-            try_place("street_name", x, y, rotation_z, text=arterial_edge_names[edge_index])
+            x, y = approach.at(min(corner, approach.length * 0.4), -(preset.street_width_arterial / 2.0 + 1.0))
+            dx, dy = approach.direction
+            try_place("street_name", x, y, _facing_to_rotation_z(-dy, dx), text=names[approach.street])
 
     return placements
 
@@ -557,6 +492,8 @@ def _build_traffic_light(name, placement: SignPlacement):
     recognizable traffic light silhouette rather than a plain box."""
     import bpy
 
+    from ...materials.node_builder import drive_by_frame
+
     verts_post, faces_post = _post_mesh_data(_TRAFFIC_LIGHT_POLE_HEIGHT)
     all_verts = list(verts_post)
     all_faces = list(faces_post)
@@ -589,11 +526,15 @@ def _build_traffic_light(name, placement: SignPlacement):
     mesh.update(calc_edges=True)
 
     body_mat = _get_or_create_signage_material("traffic_light_body", (0.08, 0.08, 0.08, 1.0))
-    red_mat = _get_or_create_signage_material("traffic_light_red", (0.85, 0.1, 0.05, 1.0), emission_strength=1.0)
+    red_mat = _get_or_create_signage_material("traffic_light_red", (0.85, 0.1, 0.05, 1.0), emission_strength=0.02)
     yellow_mat = _get_or_create_signage_material("traffic_light_yellow", (0.9, 0.75, 0.05, 1.0),
-                                                  emission_strength=0.4)
+                                                  emission_strength=6.0)
     green_mat = _get_or_create_signage_material("traffic_light_green", (0.05, 0.65, 0.15, 1.0),
-                                                 emission_strength=0.4)
+                                                 emission_strength=0.02)
+    # Out of service: the traffic (traffic.py) sorts itself out, the amber light blinks.
+    amber = next(n for n in yellow_mat.node_tree.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled").inputs["Emission Strength"]
+    if yellow_mat.node_tree.animation_data is None:
+        drive_by_frame(amber, "6.0 if sin(frame * 0.2618) > 0 else 0.0")
     for mat in (body_mat, red_mat, yellow_mat, green_mat):
         mesh.materials.append(mat)
 

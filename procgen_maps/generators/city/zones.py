@@ -13,8 +13,12 @@ from .layout import Block
 from ...utils import noise as _noise
 
 
+MIN_BUILDING_BLOCK = 170.0       # sq m; smaller blocks stay green
+
+
 def classify_zones(blocks: List[Block], preset, seed=None) -> Dict[int, str]:
-    """Return {block.id: zone_name} for every block in `blocks`."""
+    """Return {block.id: zone_name} for every block in `blocks`. Blocks too
+    small for a house are parks whatever the mix says."""
     rng_seed = preset.seed if seed is None else seed
     if not blocks:
         return {}
@@ -47,6 +51,9 @@ def classify_zones(blocks: List[Block], preset, seed=None) -> Dict[int, str]:
 
     for block, *_ in remaining:
         assignment[block.id] = "residential"
+    for block in blocks:
+        if block.area < MIN_BUILDING_BLOCK:
+            assignment[block.id] = "park"
 
     return assignment
 

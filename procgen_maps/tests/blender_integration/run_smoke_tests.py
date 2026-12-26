@@ -8,6 +8,7 @@ a plain script that registers the addon, exercises every generator and
 exporter operator, and exits 0/1 so it can gate CI. The pure-Python logic
 these operators build on is covered separately by procgen_maps/tests/test_*.py.
 """
+import math
 import os
 import sys
 import tempfile
@@ -93,18 +94,18 @@ def main():
     def regenerate_without_leaks():
         from procgen_maps import validation
 
-        before = datablock_counts()
-        settings.seed = 8
-        bpy.ops.procgen_maps.generate_terrain()
-        bpy.ops.procgen_maps.generate_city()
-        bpy.ops.procgen_maps.generate_dungeon()
-        settings.night_mode = True
-        settings.night_mode = False
-        settings.seed = 7
-        bpy.ops.procgen_maps.generate_terrain()
-        bpy.ops.procgen_maps.generate_city()
-        bpy.ops.procgen_maps.generate_dungeon()
-        after = datablock_counts()
+        def both_seeds():
+            for seed in (8, 7):
+                settings.seed = seed
+                bpy.ops.procgen_maps.generate_terrain()
+                bpy.ops.procgen_maps.generate_city()
+                bpy.ops.procgen_maps.generate_dungeon()
+                settings.night_mode = True
+                settings.night_mode = False
+            return datablock_counts()
+
+        before = both_seeds()                  # asset meshes stay cached: the first round fills the cache
+        after = both_seeds()
         grown = {k: after[k] - before[k] for k in before if after[k] > before[k]}
         _check(f"regenerate (same seed again) does not grow datablocks {grown}", not grown)
         _check("no orphan datablocks after regenerate", not validation.orphan_datablocks())
@@ -253,10 +254,66 @@ def main():
         scene.camera = previous
         bpy.data.cameras.remove(camera.data)
 
+    def living_city():
+        from procgen_maps import validation
+        from procgen_maps.materials import city_mat
+        from procgen_maps.rendering import flight
+        from procgen_maps.utils import animation
+
+        def tagged(key):
+            return [obj for obj in bpy.data.objects if obj.get(key) is not None]
+
+        def effects():
+            return {obj.name for obj in bpy.data.objects if obj.name in
+                    ("ProcgenMaps_Smoke", "ProcgenMaps_Birds", "ProcgenMaps_Rain", "ProcgenMaps_Snowfall")}
+
+        bpy.ops.procgen_maps.generate_city()
+        buildings = tagged("procgen_maps_boxes")
+        _check(f"every building has the facade material ({len(buildings)})", buildings and all(
+            obj.data.materials[0] is not None and obj.data.materials[0].name == city_mat.CITY_MATERIAL_NAME for obj in buildings))
+        turns = {round(math.degrees(obj.rotation_euler.z) % 90.0) for obj in buildings}
+        _check(f"buildings follow bent streets ({len(turns)} directions)", len(turns) > 5)
+
+        cars = tagged("procgen_maps_traffic")
+        _check(f"moving cars ({len(cars)})", len(cars) > 3)
+        scene.frame_set(1)
+        start = [obj.matrix_world.translation.copy() for obj in cars]
+        scene.frame_set(49)
+        moved = [(obj.matrix_world.translation - at).length for obj, at in zip(cars, start)]
+        _check(f"all of them drive ({min(moved):.1f} to {max(moved):.1f} m in 2 s)", min(moved) > 1.0 and max(moved) < 40.0)
+        _check("their motion repeats for ever", all(
+            curve.modifiers and curve.modifiers[0].type == 'CYCLES' for curve in animation.curves_of(cars[0])))
+        scene.frame_set(1)
+
+        for season, weather, expected in (("WINTER", "SNOW", "ProcgenMaps_Snowfall"), ("AUTUMN", "RAIN", "ProcgenMaps_Rain")):
+            settings.season, settings.weather = season, weather
+            _check(f"{season} with {weather}: {sorted(effects())}", expected in effects())
+            _check(f"{season}: no orphan datablocks", not validation.orphan_datablocks())
+        settings.season, settings.weather = "SUMMER", "CLEAR"
+        _check(f"summer again: no falling water ({sorted(effects())})", not effects() & {"ProcgenMaps_Rain", "ProcgenMaps_Snowfall"})
+
+        count = len(buildings)
+        _check("edit_streets FINISHED", bpy.ops.procgen_maps.edit_streets() == {'FINISHED'})
+        _check("the layout is now drawn by hand", settings.layout_mode == "custom")
+        bpy.ops.procgen_maps.generate_city()
+        again = len(tagged("procgen_maps_boxes"))
+        _check(f"the untouched curves give the same kind of city ({count} -> {again} buildings)", abs(again - count) <= 0.2 * count)
+        settings.layout_mode = "organic"
+
+        for kind in ("ORBIT", "FLYOVER", "DRIVE"):
+            settings.flight_kind, settings.flight_seconds = kind, 5.0
+            _check(f"create_flight {kind} FINISHED", bpy.ops.procgen_maps.create_flight() == {'FINISHED'})
+            camera = scene.camera
+            scene.frame_set(scene.frame_start)
+            first = camera.matrix_world.translation.copy()
+            scene.frame_set((scene.frame_start + scene.frame_end) // 2)
+            _check(f"{kind}: the camera flies", camera.name == flight.CAMERA_NAME and (camera.matrix_world.translation - first).length > 1.0)
+        scene.frame_set(1)
+
     # `-- --parts=core,graphics,...` runs a subset, so the parts can run in
     # parallel processes; without it everything runs.
     chosen = next((arg.split("=", 1)[1].split(",") for arg in sys.argv if arg.startswith("--parts=")),
-                  ["core", "graphics", "gltf", "exports", "fbx", "render"])
+                  ["core", "graphics", "living", "gltf", "exports", "fbx", "render"])
     _run_stage("Generate terrain", generate_terrain)
     _run_stage("Generate city", generate_city)
     _run_stage("Generate dungeon", generate_dungeon)
@@ -272,6 +329,9 @@ def main():
     if "graphics" in chosen:
         _run_stage("Graphics features", graphics)
         _run_stage("Validate map after the graphics stage", validate_map)
+    if "living" in chosen:
+        _run_stage("Traffic, seasons, street curves and flights", living_city)
+        _run_stage("Validate map after the living city stage", validate_map)
 
     with tempfile.TemporaryDirectory(prefix="procgen_maps_smoke_") as tmp_dir:
         settings.export_directory = tmp_dir
