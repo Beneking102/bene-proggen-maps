@@ -20,7 +20,7 @@ from typing import Dict, List, Set, Tuple
 
 import numpy as np
 
-from . import buildings
+from . import buildings, facade
 from .buildings import BuildingPlan, FacadeType
 from .layout import Block
 
@@ -128,7 +128,7 @@ def plan_special_buildings(blocks: List[Block], zone_by_block: Dict[int, str], p
     return plans, reserved
 
 
-def build_special_building_meshes(plans: List[BuildingPlan], terrain_params=None, collection=None):
+def build_special_building_meshes(plans: List[BuildingPlan], terrain_params=None, collection=None, detail="STANDARD"):
     """Builds the shells via buildings.build_building_meshes (identical
     construction to regular buildings - same windows/roof/interior/material
     slots), then adds an illuminated sign Text object per building and a
@@ -138,7 +138,8 @@ def build_special_building_meshes(plans: List[BuildingPlan], terrain_params=None
     buildings.build_building_meshes."""
     from .. import terrain as terrain_gen
 
-    building_objects, extra_objects = buildings.build_building_meshes(plans, terrain_params, collection=collection)
+    building_objects, extra_objects = buildings.build_building_meshes(plans, terrain_params, collection=collection,
+                                                                      detail=detail)
 
     for index, (plan, obj) in enumerate(zip(plans, building_objects)):
         spec = SPECIAL_SPEC_BY_KEY.get(plan.facade.key)
@@ -174,7 +175,9 @@ def _build_sign(name, plan: BuildingPlan, spec: SpecialBuildingSpec, base_z: flo
 
     min_y = min(p[1] for p in plan.footprint)
     cx = sum(p[0] for p in plan.footprint) / len(plan.footprint)
-    sign_z = base_z + spec.floor_height * 0.65
+    # Gates reach up to 62 % of the ground floor: their sign goes on the wall above.
+    above_gates = facade.style_for(plan).front == "gate"
+    sign_z = base_z + spec.floor_height * (0.79 if above_gates else 0.65)
 
     curve = bpy.data.curves.new(name, type='FONT')
     curve.body = spec.sign_text

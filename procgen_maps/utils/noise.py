@@ -39,6 +39,18 @@ def value_noise_2d(x, y, seed=0):
 
 
 def _hash_grid(ix, iy, seed):
+    """Hash of integer lattice points (arrays), in [0, 1]. Points of a dense
+    grid share few lattice points, so those are hashed once and looked up."""
+    if ix.size > 4096 and ix.shape == iy.shape:
+        x0, y0 = int(ix.min()), int(iy.min())
+        columns, rows = int(ix.max()) - x0 + 1, int(iy.max()) - y0 + 1
+        if columns * rows * 4 < ix.size:
+            ys, xs = np.mgrid[y0:y0 + rows, x0:x0 + columns]
+            return _hash_lattice(xs, ys, seed).ravel()[(iy - y0) * columns + (ix - x0)]
+    return _hash_lattice(ix, iy, seed)
+
+
+def _hash_lattice(ix, iy, seed):
     # Integer overflow here is intentional wraparound (standard for this kind
     # of hash), not a bug - silence numpy's overflow warning for it.
     with np.errstate(over="ignore"):

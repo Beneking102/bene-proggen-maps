@@ -10,6 +10,8 @@ import random
 from dataclasses import dataclass
 from typing import Dict, List, Tuple
 
+import numpy as np
+
 from ...assets import library
 from ...utils.spatial import SpatialHashGrid
 from .. import landscape
@@ -90,11 +92,6 @@ def plan_props(graph: StreetGraph, blocks: List[Block], zone_by_block: Dict[int,
         radius = max(math.hypot(p[0] - cx, p[1] - cy) for p in plan.footprint)
         grid.insert(f"building_{index}", cx, cy, radius)
 
-    def height_at(x, y):
-        if terrain_params is None:
-            return 0.0
-        return terrain_gen.sample_world_height(x, y, terrain_params)
-
     park_by_block = {spec.block_id: spec for spec in (park_specs or [])}
 
     def try_place(asset_id, x, y, rotation_z=0.0, scale=1.0):
@@ -111,7 +108,7 @@ def plan_props(graph: StreetGraph, blocks: List[Block], zone_by_block: Dict[int,
                 river.contains(x, y, river.bank_margin + radius):
             return False
         grid.insert(asset_id, x, y, radius)
-        placements.append(PropPlacement(asset_id, (x, y, height_at(x, y)), rotation_z, scale))
+        placements.append(PropPlacement(asset_id, (x, y, 0.0), rotation_z, scale))
         return True
 
     for (a, b, street_class) in graph.edges:
@@ -238,8 +235,9 @@ def plan_props(graph: StreetGraph, blocks: List[Block], zone_by_block: Dict[int,
         # generators/landscape.py, which also paints the ground under them.
         wild = landscape.hedgerow_points(city_radius, world_half, landscape_seed, rng)
         wild += plan_forest_ring(city_radius, rng, seed=landscape_seed)
-        for x, y, scale, rotation_z in wild:
-            if setback.road_clearance((x, y, x, y), rim_roads) < SIDEWALK_WIDTH + 1.0:
+        clearance = setback.points_road_clearance([point[:2] for point in wild], rim_roads)
+        for (x, y, scale, rotation_z), clear in zip(wild, clearance.tolist()):
+            if clear < SIDEWALK_WIDTH + 1.0:
                 continue
             # The ring starts just outside the city circle, which the
             # outermost blocks can still reach: no wild trees on a rim
@@ -248,6 +246,11 @@ def plan_props(graph: StreetGraph, blocks: List[Block], zone_by_block: Dict[int,
                 continue
             try_place(rng.choice(tree_ids), x, y, rotation_z=rotation_z, scale=scale)
 
+    if terrain_params is not None and placements:
+        # All heights in one go: sampling the noise point by point took longer than everything above.
+        x, y = np.array([placement.location[:2] for placement in placements]).T
+        for placement, z in zip(placements, terrain_gen.sample_world_height(x, y, terrain_params).tolist()):
+            placement.location = (*placement.location[:2], z)
     return placements
 
 

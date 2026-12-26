@@ -21,6 +21,10 @@ _COLORS = {
     "car_tyre": (0.018, 0.018, 0.018, 1.0),
     "car_light": (0.80, 0.82, 0.85, 1.0),
     "car_taillight": (0.35, 0.01, 0.01, 1.0),
+    "bush_leaf": (0.045, 0.120, 0.030, 1.0),
+    "street_metal": (0.030, 0.055, 0.045, 1.0),
+    "hydrant_red": (0.48, 0.03, 0.02, 1.0),
+    "bike_blue": (0.03, 0.14, 0.40, 1.0),
     "cover_grass": (0.060, 0.170, 0.030, 1.0),
     "cover_fern": (0.030, 0.105, 0.022, 1.0),
     "cover_flower_white": (0.80, 0.80, 0.76, 1.0),
@@ -48,6 +52,9 @@ _COLORS = {
 _ROUGHNESS_OVERRIDES = {
     "car": 0.35,
     "car_glass": 0.05,
+    "street_metal": 0.45,
+    "hydrant_red": 0.4,
+    "bike_blue": 0.3,
     "car_tyre": 0.9,
     "car_light": 0.1,
     "car_taillight": 0.15,
@@ -68,6 +75,7 @@ _ROUGHNESS_OVERRIDES = {
 # shift range, value/brightness range).
 _PER_INSTANCE_VARIATION = {
     "tree_canopy": (0.045, (0.7, 1.35)),
+    "bush_leaf": (0.03, (0.75, 1.3)),
     "cover_fern": (0.03, (0.7, 1.3)),
     "cover_stone": (0.02, (0.6, 1.4)),
     "tree_trunk": (0.02, (0.8, 1.2)),
@@ -106,7 +114,7 @@ _TEXTURES = {
     "cover_stone": ("rock", False, 0.6),
 }
 _WET_KEYS = ("park_path", "parking_asphalt", "parking_line", "bridge")
-_LEAF_KEYS = ("tree_canopy", "cover_grass", "cover_fern", "cover_flower_white", "cover_flower_yellow")
+_LEAF_KEYS = ("tree_canopy", "bush_leaf", "cover_grass", "cover_fern", "cover_flower_white", "cover_flower_yellow")
 
 LAMP_GLOW_NODE_NAME = "ProcgenMaps_LampGlow"
 LAMP_GLOW_COLOR = (1.0, 0.72, 0.36, 1.0)

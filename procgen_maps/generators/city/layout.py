@@ -84,6 +84,9 @@ class RiverSpec:
 
     def contains(self, x: float, y: float, extra: float = 0.0) -> bool:
         """Inside the water (plus `extra` meters, e.g. the bank)."""
+        reach = self.half_width + extra
+        if not min(p[0] for p in self.points) - reach <= x <= max(p[0] for p in self.points) + reach:
+            return False
         return self.distance(x, y) < self.half_width + extra
 
     def corridors(self, extra: float = 0.0):

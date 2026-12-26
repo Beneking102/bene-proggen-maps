@@ -82,6 +82,40 @@ def leaf_crown(lobes, count: int, leaf_size: float, seed: str):
     return leaves.result()
 
 
+def box_crown(size: Vec, base_z: float, count: int, leaf_size: float, seed: str):
+    """Leaves on the sides and the top of a box standing at `base_z`: a trimmed hedge."""
+    rng = random.Random(f"hedge:{seed}")
+    leaves = _Leaves()
+    sx, sy, sz = size
+    sides = (((1.0, 0.0, 0.0), sy * sz), ((-1.0, 0.0, 0.0), sy * sz), ((0.0, 1.0, 0.0), sx * sz),
+             ((0.0, -1.0, 0.0), sx * sz), ((0.0, 0.0, 1.0), sx * sy))
+    for out, area in sides:
+        for _ in range(int(count * area / sum(a for _o, a in sides))):
+            spot = [rng.uniform(-0.5, 0.5) if axis == 0.0 else 0.5 * axis * rng.uniform(0.92, 1.06) for axis in out]
+            point = (spot[0] * sx, spot[1] * sy, base_z + (spot[2] + 0.5) * sz)
+            tip = _unit(_add(out, _random_direction(rng), 0.95))
+            side = _unit(_cross(tip, _random_direction(rng)))
+            length = leaf_size * rng.uniform(0.7, 1.3)
+            leaves.rhombus(point, tip, side, length, length * 0.7, _unit(_add(out, _random_direction(rng), 0.45)))
+    return leaves.result()
+
+
+def crown_lobes(shape: str, radius: float, middle: float, seed: str):
+    """Spheres [(x, y, z, radius)] a broadleaf crown is made of: a large one
+    and a ring of smaller ones, so the outline is lumpy like a real tree's."""
+    rng = random.Random(f"lobes:{seed}")
+    round_crown = shape == "sphere"
+    lobes = [(0.0, 0.0, middle + radius * 0.1, radius * (0.78 if round_crown else 0.68))]
+    count, turn = (5, rng.uniform(0.0, math.tau)) if round_crown else (6, rng.uniform(0.0, math.tau))
+    for i in range(count):
+        angle = turn + math.tau * i / count + rng.uniform(-0.25, 0.25)
+        reach = radius * (rng.uniform(0.42, 0.55) if round_crown else rng.uniform(0.55, 0.78))
+        lobes.append((math.cos(angle) * reach, math.sin(angle) * reach, middle + radius * rng.uniform(-0.38, 0.22),
+                      radius * rng.uniform(0.40, 0.54)))
+    lobes.append((radius * rng.uniform(-0.2, 0.2), radius * rng.uniform(-0.2, 0.2), middle + radius * 0.68, radius * 0.48))
+    return lobes
+
+
 def conifer_crown(radius: float, height: float, base_z: float, count: int, seed: str):
     """Drooping needle sprays in tiers around a trunk: a conifer."""
     rng = random.Random(f"conifer:{seed}")

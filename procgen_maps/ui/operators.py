@@ -23,8 +23,7 @@ from ..utils.profiler import Profiler, count_scene_stats
 
 ROOT_COLLECTION_NAME = "ProcgenMaps"
 _LAMP_LIGHT_SUFFIX = "_light"
-# The lamp's head is a 0.25 m ball at 4 m: the light has to hang below it.
-# (At 3.8 m, until v0.15, it sat inside the ball and lit nothing at all.)
+# Below the lantern head: inside it (3.8 m, until v0.15) the light lit nothing at all.
 _LAMP_LIGHT_HEIGHT = 3.6
 # Beyond this a lamp adds nothing visible, but without a limit EEVEE
 # renders shadows of every lamp for the whole city and runs out of memory.
@@ -499,7 +498,7 @@ class PROCGEN_OT_generate_city(bpy.types.Operator):
                     instancing=settings.instancing, lod_distance=settings.lod_distance,
                     # Always scattered (hidden if off), so the toggle works without a regenerate.
                     ground_cover=settings.instancing, cover_density=settings.cover_density,
-                    cover_distance=settings.cover_distance)
+                    cover_distance=settings.cover_distance, facade_detail=settings.facade_detail)
                 result = city_gen.generate_city(preset, terrain_params=terrain_params, seed=settings.seed,
                                                  parent_collection=_root_collection(), progress=progress,
                                                  options=options)

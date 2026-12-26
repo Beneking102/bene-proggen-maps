@@ -52,6 +52,9 @@ _SEED_FOREST = 77
 
 
 def _smoothstep(x, lo, hi):
+    if isinstance(x, float):
+        t = min(max((x - lo) / (hi - lo), 0.0), 1.0)
+        return t * t * (3.0 - 2.0 * t)
     t = np.clip((np.asarray(x, dtype=np.float64) - lo) / (hi - lo), 0.0, 1.0)
     return t * t * (3.0 - 2.0 * t)
 
@@ -114,7 +117,11 @@ def forest_density(x, y, city_radius, seed):
     ring outside the city times the clump mask. What plan_forest_ring
     uses as the keep probability and what the terrain shader reads as
     the forest-floor weight."""
-    r = np.hypot(np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64)) / max(city_radius, 1.0)
+    r = np.hypot(x, y) / max(city_radius, 1.0)
+    if np.ndim(r) == 0:
+        r = float(r)        # one point: plain floats are ten times faster than 0-d arrays
+        if r <= FOREST_START or r >= FOREST_END:
+            return 0.0
     ring = _smoothstep(r, FOREST_START, FOREST_FULL) * (1.0 - _smoothstep(r, FOREST_THIN_FROM, FOREST_END))
     clump_value = _noise.fbm(x, y, scale=city_radius * FOREST_CLUMP_SCALE, octaves=3, persistence=0.5,
                              lacunarity=2.0, seed=seed + _SEED_FOREST)

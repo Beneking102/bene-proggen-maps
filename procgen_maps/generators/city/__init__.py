@@ -6,7 +6,8 @@ contract used by procgen_maps/generators/__init__.py.
 """
 from dataclasses import dataclass
 
-from . import buildings, countryside, layout, parking, parks, props, signage, special_buildings, streets, water, zones  # noqa: F401
+from . import buildings, countryside, dressing, layout, parking, parks, props, signage, special_buildings, streets, water, zones  # noqa: F401
+from .. import ground
 from ...materials import pbr
 
 CITY_ROOT_COLLECTION_NAME = "ProcgenMaps_City"
@@ -93,6 +94,9 @@ def plan_city(preset, terrain_params=None, seed=None) -> CityPlan:
         river = city_layout.river
         sign_placements = [p for p in sign_placements
                            if not river.contains(p.location[0], p.location[1], river.bank_margin)]
+    prop_placements += dressing.plan_dressing(
+        street_graph, city_layout.blocks, zone_by_block, preset, preset.seed if seed is None else seed,
+        building_plans + special_plans, prop_placements, sign_placements, parking_lot_specs, city_layout.river, terrain_params)
     return CityPlan(city_layout, zone_by_block, street_graph, building_plans, special_plans,
                     prop_placements, sign_placements, parking_lot_specs, park_specs, village_plans)
 
@@ -105,6 +109,7 @@ class SceneOptions:
     ground_cover: bool = False
     cover_density: float = 1.0
     cover_distance: float = 80.0
+    facade_detail: str = "STANDARD"      # facade.py levels: "SIMPLE" | "STANDARD" | "FULL"
 
 
 def generate_city(preset, terrain_params=None, seed=None, parent_collection=None, progress=None,
@@ -157,10 +162,11 @@ def generate_city(preset, terrain_params=None, seed=None, parent_collection=None
     park_objects = parks.build_park_surfaces(plan.park_specs, terrain_params, collection=props_coll)
     report(0.25, "buildings")
     building_objects, building_extra_objects = buildings.build_building_meshes(
-        building_plans, terrain_params, collection=buildings_coll)
+        building_plans, terrain_params, collection=buildings_coll, detail=options.facade_detail)
     special_objects, special_extra_objects = special_buildings.build_special_building_meshes(
-        special_plans, terrain_params, collection=buildings_coll)
+        special_plans, terrain_params, collection=buildings_coll, detail=options.facade_detail)
     report(0.8, "props")
+    ground.seat_props(prop_placements, ground.VisibleGround.of_scene(terrain_params))
     prop_objects = props.build_props(prop_placements, collection=props_coll, instancing=options.instancing,
                                      lod_distance=options.lod_distance)
     cover_objects = _build_ground_cover(plan, preset, terrain_params, options, props_coll,

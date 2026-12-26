@@ -77,7 +77,6 @@ _SIGN_FOOTPRINT_RADIUS = {"stop": 0.4, "speed_limit": 0.35, "street_name": 0.45,
 _POLE_HALF_WIDTH = 0.03
 _SPEED_SIGN_POLE_HEIGHT = 2.0
 _SPEED_SIGN_BOARD_WIDTH = 0.6
-_SPEED_SIGN_BOARD_HEIGHT = 0.6
 _SPEED_SIGN_BOARD_THICKNESS = 0.03
 _NAME_SIGN_POLE_HEIGHT = 2.4
 _NAME_SIGN_BOARD_WIDTH = 1.1
@@ -360,8 +359,8 @@ def _get_or_create_signage_material(key, color, emission_strength=0.0):
 def _assign_material_slots(mesh, pole_mat, board_mat, board_face_start):
     mesh.materials.append(pole_mat)
     mesh.materials.append(board_mat)
-    for index, polygon in enumerate(mesh.polygons):
-        polygon.material_index = 1 if index >= board_face_start else 0
+    # Only the readable side is colored; the back and the rim stay bare metal.
+    mesh.polygons.foreach_set("material_index", [1 if index == board_face_start else 0 for index in range(len(mesh.polygons))])
 
 
 def _post_mesh_data(pole_height):
@@ -418,9 +417,11 @@ def _build_post_and_rect_board_mesh(name, pole_height, board_width, board_height
     return mesh
 
 
-def _build_octagon_post_and_board_mesh(name, pole_height, board_radius, board_thickness, sides=8):
+def _build_octagon_post_and_board_mesh(name, pole_height, board_radius, board_thickness, sides=8, inner=0.0):
     """Post + a flat, upright octagonal board (the stop-sign shape), front
     face at local y = -board_thickness/2, same -Y-default convention.
+    With `inner`, the last face is a smaller disc in front of the board
+    (`inner` = its share of the radius): the field inside a colored ring.
     Returns (mesh, board_center_z)."""
     import bpy
 
@@ -440,6 +441,9 @@ def _build_octagon_post_and_board_mesh(name, pole_height, board_radius, board_th
     for i in range(sides):
         j = (i + 1) % sides
         faces_board.append((i, j, sides + j, sides + i))
+    if inner:
+        verts_board += [(x * inner, y - 0.004, board_center_z + (z - board_center_z) * inner) for x, y, z in ring_front]
+        faces_board.append(tuple(range(2 * sides, 3 * sides)))
 
     verts = verts_post + verts_board
     faces = faces_post + [tuple(i + 8 for i in f) for f in faces_board]
@@ -504,22 +508,24 @@ def _build_stop_sign(name, placement: SignPlacement):
 def _build_speed_limit_sign(name, placement: SignPlacement):
     import bpy
 
-    mesh = _build_post_and_rect_board_mesh(name, _SPEED_SIGN_POLE_HEIGHT, _SPEED_SIGN_BOARD_WIDTH,
-                                            _SPEED_SIGN_BOARD_HEIGHT, _SPEED_SIGN_BOARD_THICKNESS)
+    mesh, board_center_z = _build_octagon_post_and_board_mesh(
+        name, _SPEED_SIGN_POLE_HEIGHT, _SPEED_SIGN_BOARD_WIDTH / 2.0, _SPEED_SIGN_BOARD_THICKNESS, sides=20, inner=0.78)
     pole_mat = _get_or_create_signage_material("pole", (0.25, 0.25, 0.25, 1.0))
     board_mat = _get_or_create_signage_material("speed_limit_board", (0.95, 0.95, 0.95, 1.0))
-    _assign_material_slots(mesh, pole_mat, board_mat, board_face_start=6)
+    _assign_material_slots(mesh, pole_mat, _get_or_create_signage_material("stop_board", (0.75, 0.05, 0.05, 1.0)),
+                           board_face_start=6)
+    mesh.materials.append(board_mat)
+    mesh.polygons[len(mesh.polygons) - 1].material_index = 2      # the white disc inside the red ring
 
     obj = bpy.data.objects.new(name, mesh)
     obj.location = placement.location
     obj.rotation_euler = (0.0, 0.0, placement.rotation_z)
     obj["procgen_maps_sign_kind"] = "speed_limit"
 
-    board_center_z = _SPEED_SIGN_POLE_HEIGHT + _SPEED_SIGN_BOARD_HEIGHT / 2.0
     text_obj = _build_sign_text(f"{name}_Text", placement, placement.text, "speed_limit_text",
                                  (0.05, 0.05, 0.05, 1.0), board_center_z=board_center_z,
                                  front_offset=_SPEED_SIGN_BOARD_THICKNESS / 2.0 + 0.02,
-                                 size_cap=0.4, board_width=_SPEED_SIGN_BOARD_WIDTH, min_chars=2)
+                                 size_cap=0.34, board_width=_SPEED_SIGN_BOARD_WIDTH * 0.8, min_chars=2)
     return [obj, text_obj]
 
 

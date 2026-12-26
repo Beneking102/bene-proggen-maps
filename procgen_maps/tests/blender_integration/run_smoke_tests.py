@@ -140,6 +140,28 @@ def main():
         above, checked = validation.terrain_above_roads()
         _check(f"no terrain vertex above a street surface ({len(above)} of {checked})", checked > 0 and not above)
 
+    def street_paint_and_seams():
+        import collections
+
+        from mathutils import Vector
+        from mathutils.bvhtree import BVHTree
+
+        net, paint = bpy.data.objects["ProcgenMaps_Street_Network"].data, bpy.data.objects["ProcgenMaps_StreetMarkings"].data
+        tree = BVHTree.FromPolygons([v.co[:] for v in net.vertices], [tuple(p.vertices) for p in net.polygons])
+        gaps = []
+        for poly in paint.polygons:
+            middle = sum((paint.vertices[i].co for i in poly.vertices), Vector()) / 4.0
+            hit = tree.ray_cast(middle + Vector((0.0, 0.0, 3.0)), Vector((0.0, 0.0, -1.0)))[0]
+            gaps.append(middle.z - hit.z if hit is not None else 99.0)
+        _check(f"road paint lies on the asphalt ({min(gaps) * 1000:.0f} to {max(gaps) * 1000:.0f} mm, {len(gaps)} faces)",
+               0.0 < min(gaps) and max(gaps) < 0.05)
+        heights = collections.defaultdict(list)
+        for index in {i for p in net.polygons if p.material_index == 0 for i in p.vertices}:
+            x, y, z = net.vertices[index].co
+            heights[round(x, 2), round(y, 2)].append(z)
+        step = max(max(z) - min(z) for z in heights.values())
+        _check(f"streets and crossings meet without a step ({step * 1000:.0f} mm)", step < 0.02)
+
     def validate_map():
         result = bpy.ops.procgen_maps.validate_map()
         _check("validate_map FINISHED", result == {'FINISHED'})
@@ -241,6 +263,7 @@ def main():
         _run_stage("Regenerate without leaks", regenerate_without_leaks)
         _run_stage("Terrain reset on city regenerate", terrain_reset_on_city_regenerate)
         _run_stage("Terrain stays under the roads", terrain_under_roads)
+        _run_stage("Street paint and seams", street_paint_and_seams)
         _run_stage("Validate map", validate_map)
         _run_stage("Custom presets", custom_presets)
         _run_stage("Showcase bounds ignore the horizon", showcase_bounds_ignore_horizon)

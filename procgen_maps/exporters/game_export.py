@@ -110,6 +110,7 @@ class _Surgery:
     def __init__(self):
         self.created_objects = []
         self.created_meshes = []
+        self.shared_boxes = {}                             # asset id -> collider mesh
         self.created_collections = []
         self.created_materials = []
         self.created_images = []
@@ -339,7 +340,7 @@ def _export_name_for_city_object(obj, group_name, options, rename, walkable_part
     """Readable names for the big single meshes, with the Godot trimesh
     collider suffix where the mesh itself is the collider."""
     name = obj.name
-    pretty = {"ProcgenMaps_Street_Network": "Streets", "ProcgenMaps_Water": "Water",
+    pretty = {"ProcgenMaps_Street_Network": "Streets", "ProcgenMaps_Water": "Water", "ProcgenMaps_StreetMarkings": "StreetMarkings",
               "ProcgenMaps_Bridges": "Bridges", "ProcgenMaps_Parks": "ParkPaths"}.get(name)
     if pretty is None:
         return
@@ -362,17 +363,34 @@ def _world_bounds(obj):
     return lo, hi
 
 
-def _new_box_object(surgery, name, lo, hi, materials=()):
+def _building_bounds(obj):
+    """Like _world_bounds, but the footprint comes from the plan, not the mesh:
+    a building's eaves, awnings, balconies and gutters stick out past the
+    walls, and a box collider or LOD1 stand-in must not."""
+    lo, hi = _world_bounds(obj)
+    half_x, half_y = obj.get("procgen_maps_half_x"), obj.get("procgen_maps_half_y")
+    if half_x is None or half_y is None:
+        return lo, hi
+    cx, cy = obj.get("procgen_maps_center_x", (lo[0] + hi[0]) / 2.0), obj.get("procgen_maps_center_y", (lo[1] + hi[1]) / 2.0)
+    return [cx - half_x, cy - half_y, lo[2]], [cx + half_x, cy + half_y, hi[2]]
+
+
+def _new_box_object(surgery, name, lo, hi, materials=(), share=None):
+    """A box as an object of its own; boxes with the same `share` key use one mesh."""
     import bpy
 
-    verts, faces = box_corners(lo, hi)
-    mesh = bpy.data.meshes.new(name)
-    mesh.from_pydata(verts, [], faces)
-    mesh.update(calc_edges=True)
-    for material in materials:
-        mesh.materials.append(material)
+    mesh = surgery.shared_boxes.get(share) if share is not None else None
+    if mesh is None:
+        verts, faces = box_corners(lo, hi)
+        mesh = bpy.data.meshes.new(name if share is None else f"{share}_box")
+        mesh.from_pydata(verts, [], faces)
+        mesh.update(calc_edges=True)
+        for material in materials:
+            mesh.materials.append(material)
+        surgery.created_meshes.append(mesh)
+        if share is not None:
+            surgery.shared_boxes[share] = mesh
     obj = bpy.data.objects.new(name, mesh)
-    surgery.created_meshes.append(mesh)
     surgery.created_objects.append(obj)
     return obj
 
@@ -393,7 +411,7 @@ def _add_building_lod(surgery, building, group, summary):
     building.parent = holder
     building.matrix_parent_inverse.identity()
 
-    lo, hi = _world_bounds(building)
+    lo, hi = _building_bounds(building)
     materials = [building.data.materials[0]] if building.data.materials else []
     lod1 = _new_box_object(surgery, lod_name(base, 1), lo, hi, materials)
     for key in ("procgen_maps_material_index", "procgen_maps_tint", "procgen_maps_base_z",
@@ -407,7 +425,7 @@ def _add_building_lod(surgery, building, group, summary):
 
 
 def _add_box_collider(surgery, obj, collision_root, options, summary):
-    lo, hi = _world_bounds(obj)
+    lo, hi = _building_bounds(obj)
     base = obj.name[:-5] if obj.name.endswith("_LOD0") else obj.name
     collider = _new_box_object(surgery, collision_name(base, options.naming), lo, hi)
     collider.display_type = 'WIRE'
@@ -449,7 +467,7 @@ def _add_instance_collider(surgery, empty, collision_root, options, summary):
     if asset_id.startswith("tree"):
         radius = max(0.15, (hi[0] - lo[0]) * 0.08)
         lo[0], lo[1], hi[0], hi[1] = -radius, -radius, radius, radius
-    collider = _new_box_object(surgery, collision_name(empty.name, options.naming), lo, hi)
+    collider = _new_box_object(surgery, collision_name(empty.name, options.naming), lo, hi, share=asset_id or key)
     collider.display_type = 'WIRE'
     collider.matrix_world = empty.matrix_world.copy()
     bpy.data.collections[EXPORT_ROOT_NAME].objects.link(collider)
@@ -639,14 +657,10 @@ def verify_glb(filepath: str) -> Dict[str, int]:
     }
     # Remove what the import added, by hand: orphans_purge would also take
     # the addon's own unlinked instance-source collections with it.
-    for obj in imported:
-        data = obj.data
-        bpy.data.objects.remove(obj, do_unlink=True)
-        if data is not None and data.users == 0 and getattr(data, "bl_rna", None) is not None:
-            if data.bl_rna.identifier == "Mesh":
-                bpy.data.meshes.remove(data)
-            elif data.bl_rna.identifier in ("PointLight", "SpotLight", "SunLight", "AreaLight", "Light"):
-                bpy.data.lights.remove(data)
+    # In one batch: removing thousands of objects one by one takes minutes.
+    data = list({obj.data for obj in imported if obj.data is not None})
+    bpy.data.batch_remove(imported)
+    bpy.data.batch_remove([block for block in data if block.users == 0])
     for material in [m for m in bpy.data.materials if m.users == 0 and m.name not in materials_before]:
         bpy.data.materials.remove(material)
     for image in [i for i in bpy.data.images if i.users == 0 and i.name not in images_before]:

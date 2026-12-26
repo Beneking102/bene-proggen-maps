@@ -15,6 +15,8 @@ def export_fbx(filepath: str) -> None:
     from ..assets import scatter
     from ..rendering import stage
 
-    with stage.hidden(), scatter.expanded():
+    # Objects sharing a mesh instead of collection instances: for every instance
+    # Blender's exporter walks through all the others, minutes for a village.
+    with stage.hidden(), scatter.expanded(as_meshes=True):
         bpy.ops.export_scene.fbx(filepath=filepath, use_selection=False,
                                  apply_unit_scale=True, apply_scale_options='FBX_SCALE_ALL')

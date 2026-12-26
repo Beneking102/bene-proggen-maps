@@ -3,6 +3,40 @@
 All notable changes to Procgen Maps. The visual history with renders per
 version is in `PROGRESSION.md`; the plans in `ROADMAP.md`.
 
+## v0.17.0 - Design and speed (2026-12-26)
+
+**Buildings** are modelled instead of boxes with painted windows: recessed
+panes with frames, sills, shutters, balconies, cornices, piers, shop fronts,
+lobbies, garage gates, eaves, dormers, skylights (`generators/city/facade.py`).
+Rooms behind the glass are drawn by the window shader. A new **Facades**
+setting (Simple, Standard, Full) belongs to the quality levels.
+
+**Streets.** Lane lines, stop lines and zebra crossings are geometry with
+worn white and yellow paint, so they are in the glTF and FBX too. The asphalt
+has repairs, cracks, manholes and drains. Crossings are one surface that
+shares its edges with the streets: the ledge across the road is gone.
+
+**Greenery and street furniture.** Hedges, bushes, planters, bike racks,
+bins, hydrants, gardens and groves on empty lots; lantern-style lamps, trees
+with branches, round speed signs.
+
+**Faster.** Metropole: first generate 9.4 s (was 14.2 s), again 4.2 s (was
+8.6 s), with twice the geometry. FBX export of a Dorf: 4 s (was 3 minutes).
+The game glTF shares one collider mesh per kind of prop (Kleinstadt: 2,048
+meshes, was 7,352). Numbers in `OPTIMIZATION.md`.
+
+**Fixed.** Props beside a building's leveled ground hovered or sank; they
+now stand on the visible surface, and Validate Map measures against it.
+The fire station's sign hung across its gates. Colliders and LOD boxes no
+longer include eaves and awnings.
+
+**Tests.** 375 unit tests (was 324). The smoke test checks road paint and
+crossings; all six parts in parallel take 76 s (was 5 minutes).
+
+**Known limits.** The first generate of a session still spends about 4 s on
+textures. The windows' painted rooms exist in Blender only; the game export
+gets plain glass. Blender 4.x is covered by CI only, which has not run yet.
+
 ## v0.16.0 - Graphics (2026-12-26)
 
 **Six graphics features**, all in the new **Graphics** panel with four

@@ -187,6 +187,12 @@ class ProcgenMapsSettings(bpy.types.PropertyGroup):
                ("CINEMATIC", "Cinematic", "Dense ground cover, 2K textures, volumetric light, film look"),
                ("RAIN", "Rain", "Wet reflecting streets, volumetric light and strong bloom; best with Night Mode")),
         description="Sets all graphics options together; each stays editable afterwards")
+    facade_detail: bpy.props.EnumProperty(
+        name="Facades", default=_BALANCED["facade_detail"],
+        items=(("SIMPLE", "Simple", "Flat walls with windows, no decoration: about a third of the geometry"),
+               ("STANDARD", "Standard", "Recessed windows, doors, balconies, cornices, shutters; high floors are simplified"),
+               ("FULL", "Full", "Every floor modelled alike, for shots close to tall buildings")),
+        description="How much of the buildings is modelled (applies on the next Generate)")
     instancing: bpy.props.BoolProperty(
         name="Instancing", default=True,
         description="Place all trees, cars and benches through one Geometry Nodes object instead of thousands of "

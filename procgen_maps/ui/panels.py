@@ -112,6 +112,10 @@ class PROCGEN_PT_graphics_panel(_ProcgenPanel, bpy.types.Panel):
         layout.prop(settings, "graphics_level")
 
         col = layout.column(align=True)
+        col.label(text="Facades")
+        col.row(align=True).prop(settings, "facade_detail", expand=True)
+
+        col = layout.column(align=True)
         col.label(text="Instancing")
         row = col.row(align=True)
         row.prop(settings, "instancing", toggle=True)

@@ -267,7 +267,7 @@ sunk 2.6 m under the river with the bank as the blend
 **Materials** are all shared, parametrized node setups created once by a
 `get_or_create_*` function and keyed off per-object custom properties or
 per-mesh UV data rather than duplicated per object: `city_mat.py`
-(facade + window glass + roof), `road_mat.py` (asphalt with markings,
+(facade + window glass + roof), `road_mat.py` (asphalt, road paint,
 sidewalk concrete; driven by the `ProcgenMaps_Road`/`ProcgenMaps_RoadEnds`
 UV maps and `procgen_maps_road_*` properties), `terrain_mat.py` (biomes: a
 meadow band and the forest floor by radial distance, rock by slope, snow
@@ -411,3 +411,23 @@ read back with `obj.get("key")`):
   See `DEPLOYMENT.md` for how to invoke Blender headlessly.
 - `test_graphics.py` covers the graphics math and the texture, LUT and PNG
   writers.
+
+## v0.17: facades, paint, ground
+
+- `generators/city/facade.py` (pure numpy) builds a building's shell as
+  arrays: quads with four vertices of their own, six material slots, and per
+  pane its light, room and distance to the edges. `buildings.py` writes them
+  to a mesh. `style_for(plan)` picks the look, `detail` the effort.
+- `materials/window_mat.py` draws the room behind a pane from the view
+  direction (interior mapping), without geometry.
+- `streets.py`: `intersection_outline` is the asphalt polygon of a crossing;
+  street strips end at its mouths. `marking_quads` plans the paint of one
+  street in (along, across) meters; `asphalt_profile` gives the surface it
+  lies on. The asphalt is stored as triangles so that every engine folds it
+  along the same diagonal.
+- `generators/city/dressing.py` adds greenery and street furniture to a
+  finished plan, with its own random stream.
+- `generators/ground.py` is the ground as one sees it (terrain mesh with
+  building pads and road beds, sidewalks, plazas). `generate_city` seats all
+  props on it and `validation.py` checks against it. Planning still uses the
+  smooth height field.

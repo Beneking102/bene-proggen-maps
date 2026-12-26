@@ -7,12 +7,12 @@ import pytest
 
 from procgen_maps.assets.library import ASSET_DEFS
 from procgen_maps.config.presets import PRESETS
+from procgen_maps.generators.city import facade
 from procgen_maps.generators.city.buildings import (
     BuildingPlan,
     FacadeType,
     detail_rng,
     plan_buildings,
-    window_mask,
 )
 from procgen_maps.generators.city.layout import Block, generate_layout
 from procgen_maps.generators.city.parking import (
@@ -918,12 +918,14 @@ def test_detail_rng_is_stable_across_processes_and_purposes():
     assert detail_rng(7, "detail").random() != detail_rng(8, "detail").random()
 
 
-def test_window_mask_is_deterministic_and_respects_frequency_extremes():
-    assert window_mask(detail_rng(3, "windows"), 12, 0.5) == window_mask(detail_rng(3, "windows"), 12, 0.5)
-    assert window_mask(detail_rng(3, "windows"), 12, 0.5) != window_mask(detail_rng(4, "windows"), 12, 0.5)
-    assert window_mask(detail_rng(3, "windows"), 20, 1.0) == [True] * 20
-    assert window_mask(detail_rng(3, "windows"), 20, 0.0) == [False] * 20
-    assert len(window_mask(detail_rng(3, "windows"), 0, 0.5)) == 0
+def test_column_pattern_is_deterministic_mirrored_and_never_blind():
+    pattern = facade.column_pattern
+    assert pattern(detail_rng(3, "windows"), 12, 0.5) == pattern(detail_rng(3, "windows"), 12, 0.5)
+    assert pattern(detail_rng(3, "windows"), 20, 1.0) == [True] * 20
+    for seed in range(40):
+        for columns in (1, 2, 5, 8):
+            row = pattern(detail_rng(seed, "windows"), columns, 0.0)
+            assert len(row) == columns and any(row) and row == row[::-1]
 
 
 def test_lower_terrain_under_corridors_sinks_the_road_bed_once():

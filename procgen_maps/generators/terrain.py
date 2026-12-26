@@ -7,6 +7,7 @@ step. `sample_world_height` uses the exact same noise field as
 `generate_heightmap`, so streets and buildings can query terrain height
 without ray-casting against the generated mesh.
 """
+import functools
 from dataclasses import dataclass
 
 from ..utils import noise as _noise
@@ -27,9 +28,11 @@ class TerrainParams:
     seed: int = 0
 
 
+@functools.lru_cache(maxsize=2)
 def generate_heightmap(params: TerrainParams):
     """Return a (resolution, resolution) numpy array of world-space heights
-    in meters, covering a world_size x world_size square centered on the origin."""
+    in meters, covering a world_size x world_size square centered on the origin.
+    Read-only: one generate run asks for the same map half a dozen times."""
     height01 = _noise.fbm_heightmap(
         params.resolution,
         params.world_size,
@@ -39,7 +42,9 @@ def generate_heightmap(params: TerrainParams):
         scale=params.scale,
         seed=params.seed,
     )
-    return height01 * params.max_height
+    heights = height01 * params.max_height
+    heights.setflags(write=False)
+    return heights
 
 
 def sample_world_height(x, y, params: TerrainParams):
@@ -339,6 +344,9 @@ HORIZON_REACH = 8000.0         # half size of the flat far ground (beyond the sh
 HORIZON_PROPERTY = "procgen_maps_horizon"
 
 
+_landscape_cache = {}
+
+
 def write_landscape_attributes(terrain_obj, params: TerrainParams, city_radius: float, seed: int):
     """Store generators/landscape.py's field / hedge / forest masks as
     per-vertex float attributes on the terrain mesh (see
@@ -354,8 +362,14 @@ def write_landscape_attributes(terrain_obj, params: TerrainParams, city_radius: 
     coords = np.empty(count * 3, dtype=np.float32)
     mesh.vertices.foreach_get("co", coords)
     coords = coords.reshape(count, 3)
-    masks = landscape.landscape_masks(coords[:, 0].astype(np.float64), coords[:, 1].astype(np.float64),
-                                      city_radius, seed)
+    grid = coords[:, :2].astype(np.float64)
+    key = (params.resolution, params.world_size, count, city_radius, seed)
+    masks = _landscape_cache.get(key)
+    if masks is None:
+        # The terrain and the city stage of one run ask for the same masks.
+        masks = landscape.landscape_masks(grid[:, 0], grid[:, 1], city_radius, seed)
+        _landscape_cache.clear()
+        _landscape_cache[key] = masks
     for name, values in zip(LANDSCAPE_ATTRIBUTES, masks):
         attribute = mesh.attributes.get(name)
         if attribute is None or attribute.domain != 'POINT' or attribute.data_type != 'FLOAT':

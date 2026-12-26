@@ -1,5 +1,26 @@
 # Optimization
 
+## v0.17.0 profile (headless Blender 5.2, seed 7, Generate All)
+
+| Preset | v0.16 first / again | v0.17 first / again | vertices |
+|---|---|---|---|
+| Metropole | 14.2 s / 8.6 s | **9.4 s / 4.2 s** | 1.34 M -> 2.85 M |
+| Kleinstadt | 7.5 s / 2.9 s | 7.3 s / 2.2 s | 0.47 M -> 0.93 M |
+
+Both versions measured one after the other on the same machine, single runs.
+
+- **Planning** gives the same plans in about a quarter of the time: noise
+  looks lattice points up instead of hashing each one, the spatial grid
+  tests only the cells a disc covers, road clearance works on arrays.
+- **Buildings** are numpy arrays written with `foreach_set`. From the tenth
+  floor up, panes sit on an uncut wall, which nobody can see from the street.
+- **FBX export** (Dorf): 182 s -> 4 s. For every collection instance
+  Blender's exporter walks through all instances. `scatter.expanded(as_meshes=True)`
+  hands it ordinary objects that share their meshes.
+- **Game glTF:** one collider mesh per kind of prop instead of one per prop.
+
+What is left: about 4 s of texture computing in the first generate.
+
 ## v0.16.0 profile (headless Blender 5.2, seed 7, Generate All)
 
 | Preset | v0.15 first / again | v0.16 first / again | objects |

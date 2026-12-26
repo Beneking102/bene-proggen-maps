@@ -2,7 +2,7 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPL%20v3-blue.svg)](LICENSE)
 
-![Kleinstadt, seed 7 - a street at golden hour with volumetric light](docs/progression/v0.16.0-golden-hour.png)
+![Kleinstadt, seed 7 - a street by day](docs/progression/v0.17.0-street-day.png)
 
 **Procgen Maps** is a Blender add-on that generates a whole map in a few
 seconds: a city with streets, buildings, parks, a river and its bridges,
@@ -15,7 +15,7 @@ seed, and runs headless as well as in the editor. Targets Blender 4.2+
 
 | | |
 |---|---|
-| ![Rain at night](docs/progression/v0.16.0-rain-night.png) | ![River by day](docs/progression/v0.16.0-river.png) |
+| ![Rain at night](docs/progression/v0.16.0-rain-night.png) | ![River by day](docs/progression/v0.17.0-river.png) |
 | ![Countryside](docs/progression/v0.15.0-hero-countryside.png) | ![Overview at night](docs/progression/v0.16.0-overview-night.png) |
 
 A 10 s flyover: [docs/progression/v0.15.0-flyover.mp4](docs/progression/v0.15.0-flyover.mp4).

@@ -1,22 +1,24 @@
-"""Road asphalt (with painted lane markings, crosswalks and wear) and
+"""Road asphalt (with repairs, cracks and manholes), road paint and
 sidewalk/curb concrete materials.
 
-Both are single shared materials driven entirely by per-mesh data that
+Asphalt and sidewalk are single shared materials driven entirely by per-mesh data that
 generators/city/streets.py writes while building each road strip - no
 texture files, no per-object material copies:
 
 - UV map ROAD_UV_NAME: `u` = meters along the strip, `v` = signed meters
-  across it (0 at the centerline). Markings are pure functions of (u, v):
-  a dashed center line (local streets) or a double solid yellow center
-  line plus dashed lane dividers (arterials), solid edge lines, and
-  zebra stripes near intersections.
+  across it (0 at the centerline). Repair patches, tar seams, manholes
+  and drains are pure functions of (u, v).
 - UV map ROAD_END_UV_NAME: `u`/`v` = distance (meters) from this point to
   the strip's start/end node, already minus the intersection fan radius,
-  or a large sentinel for ends that are not intersections. The crosswalk
-  band lives at 0.4..3.2 m of whichever end is nearer.
+  or a large sentinel for ends that are not intersections; keeps the
+  patches and covers off the crosswalks.
 - Per-face float attributes `procgen_maps_road_width` (meters) and
   `procgen_maps_road_lanes` (1 = local, 2 = arterial), read with Attribute
   nodes in GEOMETRY mode (the whole network is one mesh object).
+
+Lane markings and crosswalks are geometry of their own
+(streets.marking_quads) with one white and one yellow paint material;
+the distances below are shared by both modules.
 
 Sidewalk faces (same mesh, slot 1) reuse ROAD_UV_NAME's meter-scaled
 coordinates for a paving-slab grid.
@@ -32,14 +34,13 @@ NO_MARKINGS_V = 1000.0       # across-coordinate used by intersection fans: outs
 DASH_PERIOD = 6.0            # meters; 3 m painted, 3 m gap
 CROSSWALK_START = 0.4        # meters past the fan edge
 CROSSWALK_END = 3.2
-CROSSWALK_STRIPE = 1.0       # meters; 0.5 painted, 0.5 gap
 
 from . import atmosphere, pbr, wetness  # noqa: E402  (pure modules, no bpy at import time)
 from .node_builder import NodeBuilder  # noqa: E402
 
 
 def get_or_create_road_material():
-    """The shared asphalt material with procedural markings (created once)."""
+    """The shared asphalt material (created once)."""
     import bpy
 
     existing = bpy.data.materials.get(ROAD_MATERIAL_NAME)
@@ -63,59 +64,31 @@ def get_or_create_road_material():
     u, v = nb.uv(ROAD_UV_NAME)
     end_a, end_b = nb.uv(ROAD_END_UV_NAME)
     width = nb.attribute("procgen_maps_road_width")
-    lanes = nb.attribute("procgen_maps_road_lanes")
-    is_arterial = nb.math('GREATER_THAN', lanes, 1.5)
     abs_v = nb.math('ABSOLUTE', v)
     half_width = nb.math('MULTIPLY', width, 0.5)
-
-    dash = nb.math('LESS_THAN', nb.math('FRACT', nb.math('DIVIDE', u, DASH_PERIOD)), 0.5)
-
-    center_local = nb.math('MULTIPLY', nb.math('LESS_THAN', abs_v, 0.07), dash)
-    center_arterial = nb.band(abs_v, 0.17, 0.06)
-    center = nb.math('ADD', nb.math('MULTIPLY', center_local, nb.math('SUBTRACT', 1.0, is_arterial)),
-                     nb.math('MULTIPLY', center_arterial, is_arterial))
-
-    lane_line = nb.math('MULTIPLY', nb.math('MULTIPLY', nb.band(abs_v, nb.math('MULTIPLY', width, 0.25), 0.06), dash),
-                        is_arterial)
-    edge_line = nb.band(abs_v, nb.math('SUBTRACT', half_width, 0.3), 0.06)
-
     end_distance = nb.math('MINIMUM', end_a, end_b)
-    in_band = nb.math('MULTIPLY', nb.math('GREATER_THAN', end_distance, CROSSWALK_START),
-                      nb.math('LESS_THAN', end_distance, CROSSWALK_END))
-    stripe = nb.math('LESS_THAN', nb.math('FRACT', nb.math('DIVIDE', nb.math('ADD', v, 500.0), CROSSWALK_STRIPE)), 0.5)
-    inside_road = nb.math('LESS_THAN', abs_v, nb.math('SUBTRACT', half_width, 0.25))
-    crosswalk = nb.math('MULTIPLY', nb.math('MULTIPLY', in_band, stripe), inside_road)
-
-    lines = nb.math('MULTIPLY', nb.math('MAXIMUM', nb.math('MAXIMUM', center, lane_line), edge_line),
-                    nb.math('SUBTRACT', 1.0, in_band))
-    markings = nb.math('MAXIMUM', lines, crosswalk)
-
-    # Paint wear: large-scale noise along the strip thins the markings so
-    # they don't read as freshly printed everywhere.
     tex_coord = nb.new("ShaderNodeTexCoord")
-    wear = nb.map_range(nb.noise(tex_coord.outputs["Object"], 0.08, detail=3.0), 0.3, 0.7, 0.25, 1.0)
-    markings = nb.math('MULTIPLY', markings, wear)
-
-    yellow_mask = nb.math('MULTIPLY', center_arterial, is_arterial)
-    marking_color = nb.mix_color(yellow_mask, (0.80, 0.80, 0.74, 1.0), (0.85, 0.62, 0.12, 1.0))
 
     # Asphalt: fine aggregate grain + broad patchiness, slightly darker
-    # where tires run (two bands either side of the center line).
+    # where tires run (two bands either side of the center line). Lane
+    # markings are real geometry (ROAD_MARKINGS_MATERIAL_NAME), not shaded here.
     grain = nb.noise(tex_coord.outputs["Object"], 4.0, detail=6.0, roughness=0.7)
     patches = nb.noise(tex_coord.outputs["Object"], 0.12, detail=2.0)
     tone = nb.math('MULTIPLY', nb.map_range(grain, 0.0, 1.0, 0.75, 1.25), nb.map_range(patches, 0.0, 1.0, 0.8, 1.2))
-    tire = nb.math('MULTIPLY', nb.band(abs_v, nb.math('MULTIPLY', width, 0.28), 0.55), 0.18)
+    tire_distance = nb.math('ABSOLUTE', nb.math('SUBTRACT', abs_v, nb.math('MULTIPLY', width, 0.28)))
+    tire = nb.map_range(tire_distance, 0.15, 0.95, 0.20, 0.0)
     tone = nb.math('MULTIPLY', tone, nb.math('SUBTRACT', 1.0, tire))
     asphalt_color = nb.mix_color(nb.map_range(tone, 0.5, 1.5, 0.0, 1.0),
                                  (0.030, 0.030, 0.033, 1.0), (0.085, 0.085, 0.09, 1.0))
 
-    base_color = nb.mix_color(markings, asphalt_color, marking_color)
+    repair, seam, iron, relief = _street_details(nb, u, v, abs_v, half_width, end_distance, tex_coord.outputs["Object"])
+    asphalt_color = nb.mix_color(nb.math('MULTIPLY', repair, 0.55), asphalt_color, (0.022, 0.022, 0.024, 1.0))
+    asphalt_color = nb.mix_color(nb.math('MULTIPLY', seam, 0.8), asphalt_color, (0.008, 0.008, 0.009, 1.0))
+    base_color = nb.mix_color(iron, asphalt_color, (0.045, 0.043, 0.040, 1.0))
 
-    # Paint is smoother than aggregate: lerp roughness toward 0.55 on markings.
+    # Tar and worn iron are smoother than aggregate.
     asphalt_roughness = nb.map_range(grain, 0.0, 1.0, 0.68, 0.9)
-    roughness = nb.math('ADD', nb.math('MULTIPLY', asphalt_roughness, nb.math('SUBTRACT', 1.0, markings)),
-                        nb.math('MULTIPLY', markings, 0.55))
-    # The aggregate shows through paint and tar alike.
+    roughness = nb.math('SUBTRACT', asphalt_roughness, nb.math('MULTIPLY', nb.math('MAXIMUM', seam, iron), 0.32))
     color, roughness, height = pbr.layer(tree, "asphalt", base_color, roughness, pbr.position(tree))
     tree.links.new(color, bsdf.inputs["Base Color"])
     tree.links.new(roughness, bsdf.inputs["Roughness"])
@@ -123,8 +96,107 @@ def get_or_create_road_material():
     bump = nb.new("ShaderNodeBump")
     bump.inputs["Strength"].default_value = 0.12
     bump.inputs["Distance"].default_value = 0.02
-    tree.links.new(grain, bump.inputs["Height"])
+    tree.links.new(nb.math('ADD', grain, nb.math('MULTIPLY', relief, 6.0)), bump.inputs["Height"])
     tree.links.new(pbr.bump(tree, height, bump.outputs["Normal"], 0.7), bsdf.inputs["Normal"])
+    wetness.apply(mat)
+    atmosphere.apply_haze(mat)
+    return mat
+
+
+def _street_details(nb, u, v, abs_v, half_width, end_distance, position):
+    """What years of use leave on a street, as masks from the road's own
+    coordinates: (repair patches, tar seams, iron covers, their relief)."""
+    def cell(period, offset=0.0):
+        """(position within the cell in meters, two random numbers per cell)."""
+        shifted = nb.math('ADD', u, offset)
+        index = nb.math('FLOOR', nb.math('DIVIDE', shifted, period))
+        noise = nb.new("ShaderNodeTexWhiteNoise")
+        noise.noise_dimensions = '2D'
+        combine = nb.new("ShaderNodeCombineXYZ")
+        nb.links.new(index, combine.inputs[0])
+        nb.links.new(nb.math('MULTIPLY', half_width, 3.7 + offset), combine.inputs[1])
+        nb.links.new(combine.outputs[0], noise.inputs["Vector"])
+        split = nb.new("ShaderNodeSeparateColor")
+        nb.links.new(noise.outputs["Color"], split.inputs[0])
+        return nb.math('SUBTRACT', shifted, nb.math('MULTIPLY', index, period)), split.outputs[0], split.outputs[1]
+
+    def within(value, limit):
+        return nb.math('LESS_THAN', value, limit)
+
+    def both(a, b):
+        return nb.math('MULTIPLY', a, b)
+
+    on_strip = both(nb.math('GREATER_THAN', end_distance, CROSSWALK_END + 0.8), within(abs_v, 100.0))
+
+    # Repairs: a darker rectangle in one lane of every other stretch, edged with tar.
+    along, chance, spot = cell(19.0)
+    length = nb.math('ADD', 1.0, nb.math('MULTIPLY', spot, 2.6))
+    from_middle = nb.math('ABSOLUTE', nb.math('SUBTRACT', along, nb.math('ADD', 5.0, nb.math('MULTIPLY', spot, 8.0))))
+    lane = nb.math('MULTIPLY', half_width, nb.math('SUBTRACT', nb.math('MULTIPLY', nb.math('GREATER_THAN', spot, 0.5), 1.0), 0.5))
+    across = nb.math('ABSOLUTE', nb.math('SUBTRACT', v, lane))
+    edge = nb.math('MAXIMUM', nb.math('SUBTRACT', from_middle, length), nb.math('SUBTRACT', across, nb.math('MULTIPLY', half_width, 0.36)))
+    there = both(on_strip, within(chance, 0.45))
+    repair = both(there, within(edge, 0.0))
+    joint = both(there, within(nb.math('ABSOLUTE', edge), 0.035))
+
+    # Cracks sealed with tar: the zero line of a large noise, in some places only.
+    crack = nb.noise(position, 0.17, detail=4.0, roughness=0.62)
+    line = within(nb.math('ABSOLUTE', nb.math('SUBTRACT', crack, 0.5)), 0.0035)
+    where = nb.math('GREATER_THAN', nb.noise(position, 0.035, detail=1.0), 0.52)
+    seam = nb.math('MAXIMUM', joint, both(both(line, where), within(abs_v, 100.0)))
+
+    # Manhole covers in a lane, slotted drains along the curb.
+    along, chance, spot = cell(31.0, 7.0)
+    lane = nb.math('MULTIPLY', half_width, nb.math('SUBTRACT', nb.math('MULTIPLY', nb.math('GREATER_THAN', spot, 0.5), 0.9), 0.45))
+    du, dv = nb.math('SUBTRACT', along, 15.0), nb.math('SUBTRACT', v, lane)
+    radius = nb.math('SQRT', nb.math('ADD', both(du, du), both(dv, dv)))
+    manhole = both(both(on_strip, within(chance, 0.7)), within(radius, 0.36))
+    studs = both(nb.math('GREATER_THAN', nb.math('SINE', nb.math('MULTIPLY', du, 58.0)), 0.0),
+                 nb.math('GREATER_THAN', nb.math('SINE', nb.math('MULTIPLY', dv, 58.0)), 0.0))
+    ring = nb.band(radius, 0.315, 0.018)
+    along, _chance, _spot = cell(24.0, 3.0)
+    drain = both(both(on_strip, within(nb.math('ABSOLUTE', nb.math('SUBTRACT', along, 12.0)), 0.28)),
+                 within(nb.math('ABSOLUTE', nb.math('SUBTRACT', abs_v, nb.math('SUBTRACT', half_width, 0.19))), 0.17))
+    slots = nb.math('GREATER_THAN', nb.math('SINE', nb.math('MULTIPLY', along, 78.0)), 0.1)
+    relief = nb.math('SUBTRACT', both(manhole, nb.math('SUBTRACT', studs, nb.math('MULTIPLY', ring, 2.0))),
+                     nb.math('MULTIPLY', both(drain, slots), 3.0))
+    return repair, seam, nb.math('MAXIMUM', manhole, drain), relief
+
+
+ROAD_MARKINGS_MATERIAL_NAME = "ProcgenMaps_RoadMarkings"
+YELLOW_MARKINGS_MATERIAL_NAME = "ProcgenMaps_RoadMarkingsYellow"
+WHITE_PAINT = (0.80, 0.80, 0.74, 1.0)
+YELLOW_PAINT = (0.85, 0.62, 0.12, 1.0)
+
+
+def get_or_create_road_markings_material(yellow=False):
+    """The shared white or yellow paint for lane markings and crosswalks -
+    real geometry (streets._build_markings), not a shader pattern, so it
+    survives into glTF/FBX exports. Two materials instead of vertex colors:
+    game engines' standard shaders ignore those."""
+    import bpy
+
+    name = YELLOW_MARKINGS_MATERIAL_NAME if yellow else ROAD_MARKINGS_MATERIAL_NAME
+    existing = bpy.data.materials.get(name)
+    if existing is not None:
+        return existing
+
+    color = YELLOW_PAINT if yellow else WHITE_PAINT
+    mat = bpy.data.materials.new(name)
+    mat.diffuse_color = color
+    mat.use_nodes = True
+    tree = mat.node_tree
+    nb = NodeBuilder(tree)
+    bsdf = next(n for n in tree.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled")
+    bsdf.inputs["Roughness"].default_value = 0.6
+    # Worn by traffic: chips where the asphalt's grain sticks out, more of them in some places.
+    position = nb.new("ShaderNodeTexCoord").outputs["Object"]
+    chips = nb.noise(position, 9.0, detail=5.0, roughness=0.75)
+    age = nb.map_range(nb.noise(position, 0.25, detail=2.0), 0.35, 0.65, 0.66, 0.54)
+    worn = nb.map_range(nb.math('SUBTRACT', chips, age), 0.0, 0.05, 0.0, 0.85)
+    faded = nb.mix_color(nb.math('MULTIPLY', nb.noise(position, 1.3, detail=3.0), 0.35), color,
+                         tuple(c * 0.55 for c in color[:3]) + (1.0,))
+    tree.links.new(nb.mix_color(worn, faded, (0.055, 0.055, 0.058, 1.0)), bsdf.inputs["Base Color"])
     wetness.apply(mat)
     atmosphere.apply_haze(mat)
     return mat

@@ -95,15 +95,24 @@ entry with renders. Order and scope may shift, but the themes are fixed.
   tree instances; a Geometry Nodes scatter would make them free - see
   OPTIMIZATION.md), MSFT_lod, convex colliders, a lake.
 
-## v0.16 - Graphics (this release)
+## v0.16 - Graphics
 
 - [x] Procedural instancing: one Geometry Nodes object for all trees, cars
   and benches, instanced ground cover, detail by distance.
 - [x] PBR textures, planar reflections, emissive bloom, volumetric light,
   color grading; four quality levels.
 - [x] Textured materials in the game glTF; texture maps and LUTs as files.
-- [ ] Not done: road markings in the glTF (they exist only in the shader),
-  a faster FBX export, Metropole under 4 s.
+- [ ] Not done then: road markings in the glTF and a faster FBX export
+  (both in v0.17), Metropole under 4 s.
+
+## v0.17 - Design and speed (this release)
+
+- [x] Modelled facades, roofs and ground floors with three detail levels.
+- [x] Road markings as geometry, seamless crossings, asphalt details.
+- [x] Hedges, bushes, planters, bins, hydrants, bike racks, gardens.
+- [x] Faster planning and building, FBX export in seconds.
+- [ ] Not done: painted rooms behind the windows in the game export,
+  Metropole under 4 s (4.2 s from the second generate on).
 
 ## Later
 

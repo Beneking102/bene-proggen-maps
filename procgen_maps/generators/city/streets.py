@@ -28,6 +28,8 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Dict, List, Tuple
 
+import numpy as np
+
 from .layout import StreetSegment
 from .setback import SIDEWALK_WIDTH
 
@@ -35,6 +37,7 @@ _SNAP_TOLERANCE = 0.5  # meters; merges near-identical endpoints from overlappin
 _MAX_ROAD_SEGMENT_LENGTH = 3.0   # meters; strips are chopped into chunks this size at most so they follow the terrain (see _build_road_strip)
 
 STREETS_PREFIX = "ProcgenMaps_Street"
+MARKINGS_OBJECT_NAME = "ProcgenMaps_StreetMarkings"
 STREET_NETWORK_OBJECT_NAME = f"{STREETS_PREFIX}_Network"
 ROAD_WIDTH_ATTRIBUTE = "procgen_maps_road_width"   # per-face float: asphalt width in meters (0 on sidewalks/fans)
 ROAD_LANES_ATTRIBUTE = "procgen_maps_road_lanes"   # per-face float: 1 = local, 2 = arterial (0 on sidewalks/fans)
@@ -200,6 +203,53 @@ def corner_sidewalk_paths(node, outgoing, fan_radius, arc_segments=6):
     return pieces
 
 
+def intersection_outline(node, outgoing, fan_radius):
+    """The asphalt of a crossing or bend as one polygon around `node`:
+    [(point, mouth)], counter-clockwise. A `mouth` point starts the edge
+    shared with the end of a street strip (cut off at `fan_radius`); the
+    rest runs along the curbs of corner_sidewalk_paths. None where streets
+    meet at such an acute angle that their strips still overlap at
+    `fan_radius` - those keep an overlapping fan. Pure Python."""
+    if len(outgoing) < 2:
+        return None
+    ordered = sorted(outgoing, key=lambda item: math.atan2(item[0][1], item[0][0]))
+    outline = []
+
+    def add(point, mouth=False):
+        if outline and math.dist(outline[-1][0], point) < 1e-4:
+            outline.pop()
+        outline.append((point, mouth))
+
+    for (d, half), (inner, _outer) in zip(ordered, corner_sidewalk_paths(node, outgoing, fan_radius)):
+        x, y = node[0] + d[0] * fan_radius, node[1] + d[1] * fan_radius
+        add((x + d[1] * half, y - d[0] * half), True)
+        add((x - d[1] * half, y + d[0] * half))
+        for point in inner[1:-1]:
+            add(point)
+    if math.dist(outline[0][0], outline[-1][0]) < 1e-4:
+        outline.pop()
+    angles = [math.atan2(p[1] - node[1], p[0] - node[0]) for p, _mouth in outline]
+    steps = [(b - a) % (2.0 * math.pi) for a, b in zip(angles, angles[1:] + angles[:1])]
+    if min(steps) < 1e-3 or max(steps) > math.pi * 0.98 or abs(sum(steps) - 2.0 * math.pi) > 1e-6:
+        return None      # not star-shaped around the node
+    return outline
+
+
+def _refine(points, limit=None):
+    """Indices and fractions that split a polyline into pieces of at most `limit` meters: [(k, t)]."""
+    limit = limit or _MAX_ROAD_SEGMENT_LENGTH
+    result = []
+    for k, (p, q) in enumerate(zip(points, points[1:])):
+        pieces = max(1, math.ceil(math.dist(p, q) / limit - 1e-6))
+        result += [(k, i / pieces) for i in range(pieces)]
+    return result + [(len(points) - 2, 1.0)]
+
+
+def _along(points, k, t):
+    (ax, ay), (bx, by) = points[k], points[k + 1]
+    return (ax + (bx - ax) * t, ay + (by - ay) * t)
+
+
 def road_corridors(graph: StreetGraph, preset):
     """(ax, ay, bx, by, half_width) per edge, half_width covering asphalt plus
     both sidewalks - the ground footprint every street object occupies
@@ -221,6 +271,19 @@ def node_corridor_discs(graph: StreetGraph, preset):
             for n, degree in graph.node_degree.items() if degree >= 2]
 
 
+def straight_nodes(graph: StreetGraph):
+    """Nodes where exactly two collinear streets meet: the strips join there without a fan."""
+    directions = defaultdict(list)
+    for a, b, _street_class in graph.edges:
+        (ax, ay), (bx, by) = graph.nodes[a], graph.nodes[b]
+        length = math.hypot(bx - ax, by - ay) or 1.0
+        dx, dy = (bx - ax) / length, (by - ay) / length
+        directions[a].append((dx, dy))
+        directions[b].append((-dx, -dy))
+    return {node for node, found in directions.items()
+            if len(found) == 2 and abs(found[0][0] * found[1][0] + found[0][1] * found[1][1] + 1.0) < 1e-3}
+
+
 def build_street_meshes(graph: StreetGraph, preset, terrain_params=None, collection=None):
     """Build the whole street network (asphalt strips + sidewalks/curbs per
     edge, fans + sidewalk corners per node) into one mesh object. Returns
@@ -230,10 +293,10 @@ def build_street_meshes(graph: StreetGraph, preset, terrain_params=None, collect
     from .. import terrain as terrain_gen
     from ...materials import road_mat
 
-    def height_at(x, y):
-        if terrain_params is None:
-            return ROAD_LIFT
-        return terrain_gen.sample_world_height(x, y, terrain_params) + ROAD_LIFT
+    def height_at(_x, _y):
+        # Every vertex lies a fixed distance above the ground at its own
+        # position, so _RoadMeshData.drape adds the ground for all at once.
+        return ROAD_LIFT
 
     from ...materials import terrain_mat
 
@@ -243,19 +306,9 @@ def build_street_meshes(graph: StreetGraph, preset, terrain_params=None, collect
     # whatever ground they lie on (it shades by world position).
     verge = terrain_mat.get_or_create_terrain_material()
     fan_radius_by_node = node_fan_radii(graph, preset)
+    height_fn = (lambda x, y: terrain_gen.sample_world_height(x, y, terrain_params)) if terrain_params is not None else None
     data = _RoadMeshData()
-
-    for index, (a, b, street_class) in enumerate(graph.edges):
-        arterial = street_class == "arterial"
-        width = preset.street_width_arterial if arterial else preset.street_width_local
-        degree_a = graph.node_degree.get(a, 0)
-        degree_b = graph.node_degree.get(b, 0)
-        radius_a, radius_b = fan_radius_by_node[a], fan_radius_by_node[b]
-        _build_road_strip(
-            data, graph.nodes[a], graph.nodes[b], width, height_at,
-            crosswalk_ends=(degree_a >= 3, degree_b >= 3), fan_radii=(radius_a, radius_b),
-            sidewalk_trims=(sidewalk_trim(degree_a, radius_a), sidewalk_trim(degree_b, radius_b)),
-            lanes=2.0 if arterial else 1.0, with_sidewalks=street_class != "country")
+    markings = _MarkingMeshData()
 
     outgoing_by_node = defaultdict(list)
     country_nodes = defaultdict(lambda: True)   # True while every edge at the node is a country road
@@ -269,6 +322,41 @@ def build_street_meshes(graph: StreetGraph, preset, terrain_params=None, collect
         country_nodes[a] &= street_class == "country"
         country_nodes[b] &= street_class == "country"
 
+    straight = straight_nodes(graph)
+    outlines = {}        # node -> its asphalt polygon; the strips of these nodes end at the fan radius
+    for node, outgoing in outgoing_by_node.items():
+        if len(outgoing) >= 2 and node not in straight and not country_nodes[node]:
+            outline = intersection_outline(graph.nodes[node], outgoing, fan_radius_by_node[node])
+            if outline is not None:
+                outlines[node] = outline
+    for a, b, _street_class in graph.edges:
+        # Two crossings closer than their radii: nothing would be left of the street between them.
+        if a in outlines and b in outlines and \
+                math.dist(graph.nodes[a], graph.nodes[b]) < fan_radius_by_node[a] + fan_radius_by_node[b] + 1.0:
+            del outlines[a], outlines[b]
+    strip_trims = [(fan_radius_by_node[a] if a in outlines else 0.0, fan_radius_by_node[b] if b in outlines else 0.0)
+                   for a, b, _street_class in graph.edges]
+    edge_heights = _edge_height_profiles(graph, preset, height_fn, strip_trims)
+
+    for index, (a, b, street_class) in enumerate(graph.edges):
+        arterial = street_class == "arterial"
+        width = preset.street_width_arterial if arterial else preset.street_width_local
+        degree_a = graph.node_degree.get(a, 0)
+        degree_b = graph.node_degree.get(b, 0)
+        radius_a, radius_b = fan_radius_by_node[a], fan_radius_by_node[b]
+        _build_road_strip(
+            data, graph.nodes[a], graph.nodes[b], width, height_at,
+            crosswalk_ends=(degree_a >= 3, degree_b >= 3), fan_radii=(radius_a, radius_b),
+            sidewalk_trims=(sidewalk_trim(degree_a, radius_a), sidewalk_trim(degree_b, radius_b)),
+            lanes=2.0 if arterial else 1.0, with_sidewalks=street_class != "country", strip_trims=strip_trims[index])
+        if street_class != "country":
+            _build_markings(markings, graph.nodes[a], graph.nodes[b], width,
+                            crosswalk_ends=(degree_a >= 3, degree_b >= 3),
+                            line_trims=(0.0 if degree_a < 2 or a in straight else radius_a,
+                                        0.0 if degree_b < 2 or b in straight else radius_b),
+                            fan_radii=(radius_a, radius_b), lanes=2.0 if arterial else 1.0,
+                            edge_heights=edge_heights[index], strip_trims=strip_trims[index])
+
     for node_index, degree in graph.node_degree.items():
         if degree < 2:
             continue
@@ -278,13 +366,13 @@ def build_street_meshes(graph: StreetGraph, preset, terrain_params=None, collect
             _build_node_mesh(data, graph.nodes[node_index], fan_radius_by_node[node_index], [], height_at,
                              with_fan=True, verge=True)
             continue
-        # A fan covers every crossing and every bend; a straight-through
+        # Asphalt for every crossing and every bend; a straight-through
         # node (two collinear edges) needs none, its strips already meet.
-        straight = degree == 2 and abs(outgoing[0][0][0] * outgoing[1][0][0]
-                                       + outgoing[0][0][1] * outgoing[1][0][1] + 1.0) < 1e-3
         _build_node_mesh(data, graph.nodes[node_index], fan_radius_by_node[node_index], outgoing, height_at,
-                         with_fan=not straight)
+                         with_fan=node_index not in straight, outline=outlines.get(node_index))
 
+    if height_fn is not None:
+        data.drape(height_fn)
     mesh = data.to_mesh(STREET_NETWORK_OBJECT_NAME, (asphalt, sidewalk, verge))
     obj = bpy.data.objects.new(STREET_NETWORK_OBJECT_NAME, mesh)
     obj["procgen_maps_street_class"] = "network"
@@ -292,7 +380,173 @@ def build_street_meshes(graph: StreetGraph, preset, terrain_params=None, collect
     obj["procgen_maps_street_nodes"] = len(graph.nodes)
     if collection is not None:
         collection.objects.link(obj)
-    return [obj]
+    marking_mesh = markings.to_mesh(MARKINGS_OBJECT_NAME, [
+        road_mat.get_or_create_road_markings_material(), road_mat.get_or_create_road_markings_material(yellow=True)])
+    if marking_mesh is None:
+        return [obj]
+    marking_obj = bpy.data.objects.new(MARKINGS_OBJECT_NAME, marking_mesh)
+    marking_obj.visible_shadow = False       # paint: the small lift must not show as a shadow
+    if collection is not None:
+        collection.objects.link(marking_obj)
+    return [obj, marking_obj]
+
+
+MARKING_LIFT = 0.02           # meters the painted lines float above the asphalt, clear of z-fighting
+_STOP_LINE = 0.4              # meters, thickness of a stop line
+_STOP_LINE_GAP = 1.2          # meters from a crosswalk to where the lane lines end (and the stop line begins)
+
+
+class _MarkingMeshData:
+    """Flat painted quads - lane lines and zebra stripes as geometry, so they
+    render the same in every engine instead of only in Blender's shader."""
+
+    def __init__(self):
+        self.verts, self.faces, self.yellow = [], [], []
+
+    def quad(self, points, yellow):
+        base = len(self.verts)
+        self.verts.extend(points)
+        self.faces.append((base, base + 1, base + 2, base + 3))
+        self.yellow.append(yellow)
+
+    def to_mesh(self, name, materials):
+        import bpy
+
+        if not self.verts:
+            return None
+        mesh = bpy.data.meshes.new(name)
+        mesh.from_pydata(self.verts, [], self.faces)
+        for material in materials:
+            mesh.materials.append(material)
+        mesh.polygons.foreach_set("material_index", np.array(self.yellow, dtype=np.int32))
+        mesh.update(calc_edges=True)
+        return mesh
+
+
+def asphalt_profile(begin, finish, left, right):
+    """The surface of the asphalt strip between the distances `begin` and
+    `finish` as a function of (along, across), given the heights of its
+    left and right edge at every segment boundary.
+    Returns (height(along, across, half), cuts(across, half)): `cuts` are the
+    distances along the street where the surface folds under a line at
+    `across` - segment boundaries and the diagonals of the quads."""
+    count = len(left) - 1
+    step = (finish - begin) / count
+
+    def height(along, across, half):
+        at = (along - begin) / step
+        i = min(count - 1, max(0, int(at)))
+        t = min(1.0, max(0.0, at - i))
+        s = (half - across) / (2.0 * half)        # 0 at the left edge, 1 at the right one
+        l0, l1, r0, r1 = left[i], left[i + 1], right[i], right[i + 1]
+        if s >= t:                                # triangle left0, right0, right1
+            return l0 + (r0 - l0) * s + (r1 - r0) * t
+        return l0 + (l1 - l0) * t + (r1 - l1) * s
+
+    def cuts(across, half):
+        s = (half - across) / (2.0 * half)
+        result = [begin + i * step for i in range(1, count)]
+        result += [begin + (i + s) * step for i in range(count)
+                   if abs(left[i] + right[i + 1] - right[i] - left[i + 1]) > 0.02]
+        return sorted(result)
+
+    return height, cuts
+
+
+def marking_quads(length, width, crosswalk_ends, line_trims, fan_radii, lanes):
+    """[(u0, u1, v0, v1, yellow)] of one street in (along, across) meters:
+    center line(s), lane dividers, edge lines, stop lines and zebra stripes.
+    Lines keep out of the intersections (`line_trims`) and end before a
+    crosswalk; dashes are spread so that none is cut off."""
+    from ...materials.road_mat import CROSSWALK_END, CROSSWALK_START, DASH_PERIOD
+
+    quads = []
+    half = width / 2.0
+    begin, finish = line_trims[0], length - line_trims[1]
+    if crosswalk_ends[0]:
+        begin = max(begin, fan_radii[0] + CROSSWALK_END + _STOP_LINE_GAP)
+    if crosswalk_ends[1]:
+        finish = min(finish, length - fan_radii[1] - CROSSWALK_END - _STOP_LINE_GAP)
+
+    if finish - begin > 2.0:
+        dash = DASH_PERIOD / 2.0
+        gaps = max(1, round((finish - begin - dash) / DASH_PERIOD))
+        pitch = (finish - begin - dash) / gaps
+        dashes = [(begin + k * pitch, begin + k * pitch + dash) for k in range(gaps + 1)] if pitch > dash else [(begin, finish)]
+        if lanes > 1.5:
+            quads += [(begin, finish, v0, v1, True) for v0, v1 in ((-0.23, -0.11), (0.11, 0.23))]
+            for v in (-width * 0.25, width * 0.25):
+                quads += [(u0, u1, v - 0.06, v + 0.06, False) for u0, u1 in dashes]
+        else:
+            quads += [(u0, u1, -0.07, 0.07, False) for u0, u1 in dashes]
+        for v in (-(half - 0.3), half - 0.3):
+            quads.append((begin, finish, v - 0.06, v + 0.06, False))
+        # Traffic keeps to the right: it arrives at the end on the right half, at the start on the left one.
+        center = 0.35 if lanes > 1.5 else 0.2
+        if crosswalk_ends[0]:
+            quads.append((begin - _STOP_LINE, begin, center, half - 0.24, False))
+        if crosswalk_ends[1]:
+            quads.append((finish, finish + _STOP_LINE, -(half - 0.24), -center, False))
+
+    count = int(width - 0.5 + 0.5)                # one meter per stripe and gap, a stripe at both sides
+    first = -(count - 0.5) / 2.0
+    for end in (0, 1):
+        near, far = fan_radii[end] + CROSSWALK_START, fan_radii[end] + CROSSWALK_END
+        if not crosswalk_ends[end] or far > length:
+            continue
+        u0, u1 = (near, far) if end == 0 else (length - far, length - near)
+        quads += [(u0, u1, first + k, first + k + 0.5, False) for k in range(count)]
+    return quads
+
+
+def _build_markings(data, start, end, width, crosswalk_ends, line_trims, fan_radii, lanes, edge_heights, strip_trims):
+    """Lay one street's paint onto its asphalt, folded wherever the asphalt folds."""
+    length = math.hypot(end[0] - start[0], end[1] - start[1])
+    if length < 1e-6:
+        return
+    dx, dy = (end[0] - start[0]) / length, (end[1] - start[1]) / length
+    half = width / 2.0
+    height, cuts_at = asphalt_profile(strip_trims[0], length - strip_trims[1], *edge_heights)
+    lift = ROAD_LIFT + MARKING_LIFT
+
+    def point(u, v):
+        return (start[0] + dx * u - dy * v, start[1] + dy * u + dx * v, height(u, v, half) + lift)
+
+    for u0, u1, v0, v1, yellow in marking_quads(length, width, crosswalk_ends, line_trims, fan_radii, lanes):
+        cuts = [u for u in cuts_at((v0 + v1) / 2.0, half) if u0 + 0.02 < u < u1 - 0.02]
+        for a, b in zip([u0] + cuts, cuts + [u1]):
+            data.quad([point(a, v0), point(b, v0), point(b, v1), point(a, v1)], yellow)
+
+
+def _strip_stations(length, trims):
+    """Distances along a street at which its asphalt strip has vertices."""
+    span = length - trims[0] - trims[1]
+    count = max(1, math.ceil(span / _MAX_ROAD_SEGMENT_LENGTH))
+    return [trims[0] + span * i / count for i in range(count + 1)]
+
+
+def _edge_height_profiles(graph, preset, height_fn, strip_trims):
+    """Per street the terrain heights along both asphalt edges, at the same
+    points _build_road_strip puts its vertices (one vectorised lookup)."""
+    points, counts = [], []
+    for (a, b, street_class), trims in zip(graph.edges, strip_trims):
+        (ax, ay), (bx, by) = graph.nodes[a], graph.nodes[b]
+        length = math.hypot(bx - ax, by - ay)
+        half = _edge_half_width(street_class, preset)
+        t = np.array(_strip_stations(length, trims)) / max(length, 1e-6)
+        nx, ny = (-(by - ay) / length, (bx - ax) / length) if length > 1e-6 else (0.0, 0.0)
+        for side in (half, -half):
+            points.append(np.column_stack((ax + (bx - ax) * t + nx * side, ay + (by - ay) * t + ny * side)))
+        counts.append(len(t))
+    if not points:
+        return []
+    xy = np.concatenate(points)
+    z = np.zeros(len(xy)) if height_fn is None else np.asarray(height_fn(xy[:, 0], xy[:, 1]))
+    result, at = [], 0
+    for count in counts:
+        result.append((z[at:at + count].tolist(), z[at + count:at + 2 * count].tolist()))
+        at += 2 * count
+    return result
 
 
 class _RoadMeshData:
@@ -320,6 +574,13 @@ class _RoadMeshData:
         self.road_width.append(width)
         self.road_lanes.append(lanes)
 
+    def drape(self, height):
+        """Lift every vertex by `height(x, y)` (called once, with arrays)."""
+        if self.verts:
+            verts = np.array(self.verts, dtype=np.float64)
+            verts[:, 2] += height(verts[:, 0], verts[:, 1])
+            self.verts = verts.tolist()
+
     def to_mesh(self, name, materials):
         import bpy
 
@@ -335,18 +596,15 @@ class _RoadMeshData:
             attribute = mesh.attributes.new(attribute_name, 'FLOAT', 'FACE')
             attribute.data.foreach_set("value", values)
 
-        loop_verts = [i for face in self.faces for i in face]
+        loop_verts = np.fromiter((i for face in self.faces for i in face), dtype=np.int64)
         for uv_name, per_vertex in ((road_mat.ROAD_UV_NAME, self.road_uv), (road_mat.ROAD_END_UV_NAME, self.end_uv)):
             layer = mesh.uv_layers.new(name=uv_name)
-            flat = []
-            for i in loop_verts:
-                flat.extend(per_vertex[i])
-            layer.data.foreach_set("uv", flat)
+            layer.data.foreach_set("uv", np.array(per_vertex, dtype=np.float32)[loop_verts].ravel())
         return mesh
 
 
 def _build_road_strip(data, start, end, width, height_at, crosswalk_ends=(False, False), fan_radii=(0.0, 0.0),
-                      sidewalk_trims=(0.0, 0.0), lanes=1.0, with_sidewalks=True):
+                      sidewalk_trims=(0.0, 0.0), lanes=1.0, with_sidewalks=True, strip_trims=(0.0, 0.0)):
     """A single quad spanning the whole edge only samples terrain height at
     its 4 corners - fine for a short block face, but a long arterial can
     run for 100+ meters, and the terrain can undulate meaningfully between
@@ -361,7 +619,9 @@ def _build_road_strip(data, start, end, width, height_at, crosswalk_ends=(False,
     The sidewalks (one per side, SIDEWALK_WIDTH wide, CURB_HEIGHT above
     the asphalt, with a vertical curb face) are built the same chunked way
     over the trimmed range [trim_a, length - trim_b] so they stop short of
-    crossing streets (see sidewalk_trim). Appends to the shared `data`."""
+    crossing streets (see sidewalk_trim). The asphalt itself stops
+    `strip_trims` short of the nodes, where the crossing's own polygon
+    (intersection_outline) takes over. Appends to the shared `data`."""
     import mathutils
 
     from ...materials import road_mat
@@ -385,17 +645,20 @@ def _build_road_strip(data, start, end, width, height_at, crosswalk_ends=(False,
         return (to_start, to_end)
 
     # Asphalt strip: material 0, across = +half (left) / -half (right).
-    segment_count = max(1, math.ceil(length / _MAX_ROAD_SEGMENT_LENGTH))
+    stations = _strip_stations(length, strip_trims)
+    segment_count = len(stations) - 1
     ring = []
-    for i in range(segment_count + 1):
-        along = length * i / segment_count
+    for along in stations:
         left = point_at(along, half)
         right = point_at(along, -half)
         ring.append((data.add_vert((left[0], left[1], height_at(*left)), (along, half), end_uv_at(along)),
                      data.add_vert((right[0], right[1], height_at(*right)), (along, -half), end_uv_at(along))))
     for i in range(segment_count):
         (l0, r0), (l1, r1) = ring[i], ring[i + 1]
-        data.add_face((l0, r0, r1, l1), 0, width=width, lanes=lanes)
+        # Two triangles, not a quad: on uneven ground a quad folds along
+        # whichever diagonal an engine picks, and the paint must know which.
+        data.add_face((l0, r0, r1), 0, width=width, lanes=lanes)
+        data.add_face((l0, r1, l1), 0, width=width, lanes=lanes)
 
     no_ends = (road_mat.ROAD_END_SENTINEL, road_mat.ROAD_END_SENTINEL)
     if not with_sidewalks:
@@ -408,8 +671,7 @@ def _build_road_strip(data, start, end, width, height_at, crosswalk_ends=(False,
         for side in (1.0, -1.0):
             edge = [ring[i][0 if side > 0 else 1] for i in range(segment_count + 1)]
             feet = []
-            for i in range(segment_count + 1):
-                along = length * i / segment_count
+            for along in stations:
                 across = side * (half + COUNTRY_VERGE_WIDTH)
                 px, py = point_at(along, across)
                 feet.append(data.add_vert((px, py, height_at(px, py) - ROAD_LIFT - COUNTRY_VERGE_SINK),
@@ -457,9 +719,9 @@ def _build_road_strip(data, start, end, width, height_at, crosswalk_ends=(False,
                     data.add_face((o1, o0, s0, s1), 1)
 
 
-def _build_node_mesh(data, center, radius, outgoing, height_at, with_fan=True, sides=8, verge=False):
-    """Per street node: the asphalt fan (slot 0) that covers the overlapping
-    strip ends, plus the sidewalk corner pieces (slot 1) from
+def _build_node_mesh(data, center, radius, outgoing, height_at, with_fan=True, sides=8, verge=False, outline=None):
+    """Per street node: the asphalt (slot 0) - the polygon `outline` that
+    the strips end at, or a fan that covers their overlapping ends - plus the sidewalk corner pieces (slot 1) from
     corner_sidewalk_paths that join the trimmed strips of the meeting
     streets - or, with `verge` (a country-road bend), a grass verge ring
     (VERGE_SLOT) around the fan instead. Appends to the shared `data`."""
@@ -468,7 +730,21 @@ def _build_node_mesh(data, center, radius, outgoing, height_at, with_fan=True, s
     cx, cy = center
     no_marks = (0.0, road_mat.NO_MARKINGS_V)
     no_ends = (road_mat.ROAD_END_SENTINEL, road_mat.ROAD_END_SENTINEL)
-    if with_fan:
+    if with_fan and outline is not None:
+        rim = []
+        closed = outline + outline[:1]
+        for (p, mouth), (q, _next) in zip(closed, closed[1:]):
+            # The mouth stays one straight edge, like the strip it meets; curbs follow the ground.
+            rim += [p] if mouth else [_along((p, q), k, t) for k, t in _refine((p, q))[:-1]]
+        middle = [((x + cx) / 2.0, (y + cy) / 2.0) for x, y in rim]
+        hub = data.add_vert((cx, cy, height_at(cx, cy)), no_marks, no_ends)
+        outer, inner = ([data.add_vert((x, y, height_at(x, y)), no_marks, no_ends) for x, y in points] for points in (rim, middle))
+        for i in range(len(rim)):
+            j = (i + 1) % len(rim)
+            data.add_face((hub, inner[i], inner[j]), 0)
+            data.add_face((inner[i], outer[i], outer[j]), 0)
+            data.add_face((inner[i], outer[j], inner[j]), 0)
+    elif with_fan:
         hub = data.add_vert((cx, cy, height_at(cx, cy) + FAN_LIFT), no_marks, no_ends)
         rim = []
         for i in range(sides):
@@ -492,6 +768,8 @@ def _build_node_mesh(data, center, radius, outgoing, height_at, with_fan=True, s
                 data.add_face((rim[i], feet[i], feet[j], rim[j]), VERGE_SLOT)
 
     for inner_path, outer_path in corner_sidewalk_paths(center, outgoing, radius):
+        pieces = _refine(inner_path)
+        inner_path, outer_path = ([_along(path, k, t) for k, t in pieces] for path in (inner_path, outer_path))
         feet, tops, outers, skirts = [], [], [], []
         for (ix, iy), (ox, oy) in zip(inner_path, outer_path):
             inner_z = height_at(ix, iy)

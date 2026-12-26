@@ -93,6 +93,22 @@ def road_clearance(rect: Tuple[float, float, float, float],
     return best
 
 
+def points_road_clearance(points, roads):
+    """road_clearance for many points at once: (n,) meters to the nearest
+    road edge, +inf without roads."""
+    import numpy as np
+
+    points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    best = np.full(len(points), np.inf)
+    for (ax, ay, bx, by, width) in roads:
+        dx, dy = bx - ax, by - ay
+        along = ((points[:, 0] - ax) * dx + (points[:, 1] - ay) * dy) / max(dx * dx + dy * dy, 1e-12)
+        along = np.clip(along, 0.0, 1.0)
+        distance = np.hypot(points[:, 0] - ax - dx * along, points[:, 1] - ay - dy * along)
+        np.minimum(best, distance - width / 2.0, out=best)
+    return best
+
+
 def shrink_footprint_for_setback(center: Tuple[float, float], half_size: Tuple[float, float],
                                  roads: Sequence[Tuple[float, float, float, float, float]],
                                  required: float = SIDEWALK_WIDTH + SETBACK_MARGIN,

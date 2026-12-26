@@ -6,7 +6,31 @@ messages. Presets/seeds are noted so any image can be reproduced exactly.
 
 ---
 
-## v0.16.0 — Graphics (current)
+## v0.17.0 — Design and speed (current)
+
+Modelled facades, painted streets with seamless crossings, gardens and
+street furniture - and faster than v0.16. Details in `CHANGELOG.md`.
+
+All stills: Kleinstadt, seed 7, Cycles on the GPU.
+
+**v0.16 (left) and v0.17 (right), same map and cameras:**
+![Before and after](docs/progression/v0.17.0-before-after.jpg)
+
+**Street by day - stop lines, lanterns, planters, bikes:**
+![Street by day](docs/progression/v0.17.0-street-day.png)
+
+**The same street at night:**
+![Street at night](docs/progression/v0.17.0-street-night.png)
+
+**River:**
+![River](docs/progression/v0.17.0-river.png)
+
+**The five special buildings:**
+![Special buildings](docs/progression/v0.17.0-special-buildings.png)
+
+---
+
+## v0.16.0 — Graphics
 
 Procedural instancing, PBR textures, planar reflections, emissive bloom,
 volumetric light and color grading. What each one does is in

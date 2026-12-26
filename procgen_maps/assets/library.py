@@ -21,12 +21,12 @@ _SEGMENTS_BY_DETAIL = {"high": 10, "medium": 6, "low": 4}
 class AssetDef:
     """One procedural placeholder asset: id, category, collision footprint and its mesh builder."""
     asset_id: str
-    category: str            # 'tree' | 'lamp' | 'bench' | 'car' | 'sign' | 'rooftop' | 'furniture'
+    category: str            # 'tree' | 'lamp' | 'bench' | 'car' | 'sign' | 'greenery' | 'street' | 'rooftop' | 'furniture'
     footprint_radius: float  # meters, used for collision placement
     builder: Callable        # (detail: str) -> dict of primitive params (see assets/factory.py)
 
 
-def _tree_builder(trunk_radius, canopy_radius, height, canopy_shape):
+def _tree_builder(trunk_radius, canopy_radius, height, canopy_shape, seed):
     def builder(detail: str):
         return {
             "kind": "tree",
@@ -34,6 +34,7 @@ def _tree_builder(trunk_radius, canopy_radius, height, canopy_shape):
             "canopy_radius": canopy_radius,
             "height": height,
             "canopy_shape": canopy_shape,
+            "seed": seed,
             "segments": _SEGMENTS_BY_DETAIL[detail],
             "leafy": detail == "high",    # real leaves up close, a plain volume from afar
         }
@@ -55,6 +56,22 @@ def _car_builder(detail: str):
 
 def _sign_builder(detail: str):
     return {"kind": "sign", "pole_height": 2.2, "board_width": 0.8, "board_height": 0.5}
+
+
+def _bush_builder(detail: str):
+    return {"kind": "bush", "radius": 0.8, "leafy": detail == "high"}
+
+
+def _hedge_builder(detail: str):
+    return {"kind": "hedge", "size": (2.06, 0.62, 1.35), "leafy": detail == "high"}
+
+
+def _planter_builder(detail: str):
+    return {"kind": "planter", "leafy": detail == "high"}
+
+
+def _street_item_builder(kind):
+    return lambda detail: {"kind": kind, "segments": _SEGMENTS_BY_DETAIL[detail]}
 
 
 def _rooftop_unit_builder(detail: str):
@@ -123,6 +140,7 @@ for _i in range(1, 13):
             canopy_radius=1.0 + (_i % 5) * 0.25,
             height=3.5 + (_i % 6) * 0.8,
             canopy_shape=_CANOPY_SHAPES[_i % 3],
+            seed=_asset_id,
         ),
     )
 
@@ -134,6 +152,14 @@ ASSET_DEFS["rooftop_unit"] = AssetDef("rooftop_unit", "rooftop", footprint_radiu
 ASSET_DEFS["fountain"] = AssetDef("fountain", "landmark", footprint_radius=2.6, builder=_fountain_builder)
 ASSET_DEFS["rooftop_tank"] = AssetDef("rooftop_tank", "rooftop", footprint_radius=1.2, builder=_rooftop_tank_builder)
 ASSET_DEFS["antenna_mast"] = AssetDef("antenna_mast", "rooftop", footprint_radius=0.3, builder=_antenna_mast_builder)
+
+# Lot greenery and street furniture (generators/city/dressing.py).
+ASSET_DEFS["bush"] = AssetDef("bush", "greenery", footprint_radius=0.75, builder=_bush_builder)
+ASSET_DEFS["hedge"] = AssetDef("hedge", "greenery", footprint_radius=0.95, builder=_hedge_builder)
+ASSET_DEFS["planter"] = AssetDef("planter", "street", footprint_radius=0.6, builder=_planter_builder)
+ASSET_DEFS["trash_bin"] = AssetDef("trash_bin", "street", footprint_radius=0.3, builder=_street_item_builder("trash_bin"))
+ASSET_DEFS["hydrant"] = AssetDef("hydrant", "street", footprint_radius=0.3, builder=_street_item_builder("hydrant"))
+ASSET_DEFS["bike_rack"] = AssetDef("bike_rack", "street", footprint_radius=1.2, builder=_street_item_builder("bike_rack"))
 
 ASSET_DEFS["furniture_bed"] = AssetDef("furniture_bed", "furniture", footprint_radius=1.2, builder=_bed_builder)
 ASSET_DEFS["furniture_table"] = AssetDef("furniture_table", "furniture", footprint_radius=0.8, builder=_table_builder)

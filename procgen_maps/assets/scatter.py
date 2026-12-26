@@ -21,7 +21,7 @@ PROP_SCATTER_NAME = "ProcgenMaps_PropScatter"
 GROUND_COVER_NAME = "ProcgenMaps_GroundCover"
 SCATTER_PROPERTY = "procgen_maps_scatter"          # "props" | "cover"
 ASSET_LIST_PROPERTY = "procgen_maps_scatter_assets"
-INSTANCED_CATEGORIES = ("tree", "car", "bench")    # lamps keep their Empties: each one owns a night light
+INSTANCED_CATEGORIES = ("tree", "car", "bench", "greenery", "street")    # lamps keep their Empties: each one owns a night light
 
 _SOURCE_PREFIX = "ProcgenMaps_AssetSrc_Scatter_"
 _COVER_SOURCE = "ProcgenMaps_AssetSrc_Cover"
@@ -378,11 +378,14 @@ def read_placements(obj):
                 column("scatter_rotation", np.float32), column("scatter_scale", np.float32))]
 
 
-def expand():
-    """Swap every scatter object for plain collection instances. Returns
-    (created objects, [(scatter object, collection it was unlinked from)],
-    [(asset id, detail) sources the factory built for it]); the caller
-    undoes all three. Ground cover is render dressing and is left out."""
+def expand(as_meshes=False):
+    """Swap every scatter object for plain collection instances - or, with
+    `as_meshes`, all props of the scene for ordinary objects sharing one mesh
+    per asset. Returns (created objects, [(object, collection it was
+    unlinked from)], [(asset id, detail) sources the factory built for it]);
+    the caller undoes all three. Ground cover is render dressing and is left out."""
+    import bpy
+
     from . import factory
 
     known = set(factory._source_collection_cache)
@@ -391,19 +394,49 @@ def expand():
         collections = list(obj.users_collection)
         if obj[SCATTER_PROPERTY] == "props" and collections:
             for asset_id, location, rotation_z, scale in read_placements(obj):
-                created.append(factory.spawn(asset_id, location, rotation_z=rotation_z, scale=scale,
-                                             collection=collections[0], sway=False))
+                if as_meshes:
+                    source = factory._get_or_build_instance_source(asset_id, "high")
+                    created.append(_mesh_copy(f"{asset_id}_inst", source, collections[:1]))
+                    created[-1].location = location
+                    created[-1].rotation_euler = (0.0, 0.0, rotation_z)
+                    created[-1].scale = (scale,) * 3
+                else:
+                    created.append(factory.spawn(asset_id, location, rotation_z=rotation_z, scale=scale,
+                                                 collection=collections[0], sway=False))
         for collection in collections:
             collection.objects.unlink(obj)
             unlinked.append((obj, collection))
+    if as_meshes:
+        for obj in list(bpy.context.scene.objects):
+            source = obj.instance_collection if obj.type == 'EMPTY' else None
+            if source is None or obj.get("procgen_maps_asset_id") is None or len(source.objects) != 1:
+                continue
+            collections = list(obj.users_collection)
+            created.append(_mesh_copy(obj.name, source, collections))
+            created[-1].matrix_world = obj.matrix_world.copy()
+            for collection in collections:
+                collection.objects.unlink(obj)
+                unlinked.append((obj, collection))
     return created, unlinked, [key for key in factory._source_collection_cache if key not in known]
+
+
+def _mesh_copy(name, source, collections):
+    import bpy
+
+    obj = bpy.data.objects.new(name, source.objects[0].data)
+    for collection in collections:
+        collection.objects.link(obj)
+    return obj
 
 
 class expanded:
     """Context manager around `expand` for exporters without scene surgery of their own."""
 
+    def __init__(self, as_meshes=False):
+        self.as_meshes = as_meshes
+
     def __enter__(self):
-        self.created, self.unlinked, self.built = expand()
+        self.created, self.unlinked, self.built = expand(self.as_meshes)
         return self
 
     def __exit__(self, *exc):

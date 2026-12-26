@@ -339,15 +339,14 @@ def validate_scene(terrain_params=None, report: ValidationReport = None) -> Vali
 
     if terrain_params is not None and bpy.data.objects.get(terrain_gen.TERRAIN_OBJECT_NAME) is not None:
         checked = 0
+        props = []       # (name, x, y, z)
         for obj in bpy.data.objects:
             asset_id = obj.get("procgen_maps_asset_id")
             if asset_id is not None and not obj.name.startswith("ProcgenMaps_AssetMaster"):
                 category = library.get_asset(asset_id).category
                 if category in ("furniture", "rooftop"):
                     continue   # placed on floors/roofs, not on the ground
-                expected = terrain_gen.sample_world_height(obj.location.x, obj.location.y, terrain_params)
-                checked += 1
-                _check_height(report, obj, expected, tolerance=0.3)
+                props.append((obj.name, *obj.location))
             elif obj.get("procgen_maps_facade_type") is not None and obj.get("procgen_maps_base_z") is not None:
                 if obj.get("procgen_maps_center_x") is not None:
                     cx, cy = float(obj["procgen_maps_center_x"]), float(obj["procgen_maps_center_y"])
@@ -373,9 +372,9 @@ def validate_scene(terrain_params=None, report: ValidationReport = None) -> Vali
                                (obj.location.x, obj.location.y))
         for obj in scatter.scatter_objects("props"):
             for asset_id, (x, y, z), _rotation, _scale in scatter.read_placements(obj):
-                expected = terrain_gen.sample_world_height(x, y, terrain_params)
-                checked += 1
-                _check_ground(report, f"{asset_id} (instanced)", x, y, z, expected, tolerance=0.3)
+                props.append((f"{asset_id} (instanced)", x, y, z))
+        _check_props(report, props, terrain_params)
+        checked += len(props)
         report.checked["ground_contact"] = checked
 
     if bpy.data.objects.get(terrain_gen.TERRAIN_OBJECT_NAME) is not None:
@@ -451,6 +450,25 @@ def terrain_above_roads(tolerance=0.005):
 def _check_height(report, obj, expected, tolerance, actual=None):
     z = obj.location.z if actual is None else actual
     _check_ground(report, obj.name, obj.location.x, obj.location.y, z, expected, tolerance)
+
+
+def _check_props(report, props, terrain_params, tolerance=0.3):
+    """Props against the ground one sees (terrain mesh with its pads and
+    road beds, sidewalks, plazas), not the height field it was made from."""
+    from .generators import ground, terrain as terrain_gen
+
+    if not props:
+        return
+    xs, ys = [p[1] for p in props], [p[2] for p in props]
+    surface = ground.VisibleGround.of_scene(terrain_params)
+    if surface is None:
+        import numpy as np
+
+        expected = terrain_gen.sample_world_height(np.array(xs), np.array(ys), terrain_params)
+    else:
+        expected = surface.heights(xs, ys)
+    for (name, x, y, z), height in zip(props, expected.tolist()):
+        _check_ground(report, name, x, y, z, height, tolerance)
 
 
 def _check_ground(report, name, x, y, z, expected, tolerance):

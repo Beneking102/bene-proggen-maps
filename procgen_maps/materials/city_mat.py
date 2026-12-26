@@ -28,6 +28,8 @@ WINDOW_MATERIAL_NAME = "ProcgenMaps_CityWindow"
 ROOF_MATERIAL_NAME = "ProcgenMaps_CityRoof"
 TRIM_MATERIAL_NAME = "ProcgenMaps_CityTrim"
 AWNING_MATERIAL_NAME = "ProcgenMaps_CityAwning"
+STONE_MATERIAL_NAME = "ProcgenMaps_CityStone"
+STONE_COLOR = (0.56, 0.54, 0.49, 1.0)
 # Names of the per-face float attributes generators/city/buildings.py writes
 # (kept in sync with its WINDOW_LIT_ATTRIBUTE / WINDOW_WARM_ATTRIBUTE).
 WINDOW_LIT_ATTRIBUTE = "procgen_maps_window_lit"
@@ -425,19 +427,13 @@ def get_or_create_roof_material():
 
 
 def get_or_create_window_material():
-    """The material assigned to recessed window-pane faces (mesh slot 1) -
-    see generators/city/buildings.py's _add_window_row, which sets
-    face.material_index = 1 on the pane it carves.
-
-    Transmission Weight = 1 makes this actual see-through glass (so the
-    generated building interiors - generators/city/buildings.py's
-    _build_ground_floor_interior - are visible from outside), rather than a
-    solid tinted panel. Requires EEVEE Next's raytracing (scene.eevee.
-    use_raytracing = True) to actually render as transparent - without it,
-    EEVEE falls back to treating it as opaque."""
+    """Mesh slot 1, every window pane: the night lighting is wired here, the
+    look (frames, rooms, curtains) in window_mat.py. Ground-floor panes are
+    see-through glass; EEVEE shows them as such only with
+    scene.eevee.use_raytracing."""
     import bpy
 
-    from . import atmosphere
+    from . import atmosphere, window_mat
 
     existing = bpy.data.materials.get(WINDOW_MATERIAL_NAME)
     if existing is not None:
@@ -454,13 +450,7 @@ def get_or_create_window_material():
     output.location = (400, 0)
     bsdf = nodes.new("ShaderNodeBsdfPrincipled")
     bsdf.location = (100, 0)
-    # Slightly blue-green tinted glass; a touch of roughness so the sky
-    # reflection reads as a sheet of glass rather than a perfect mirror.
-    bsdf.inputs["Base Color"].default_value = (0.45, 0.58, 0.62, 1.0)
-    bsdf.inputs["Roughness"].default_value = 0.08
-    bsdf.inputs["Transmission Weight"].default_value = 0.92
     bsdf.inputs["IOR"].default_value = 1.45
-    bsdf.inputs["Emission Color"].default_value = (1.0, 0.85, 0.5, 1.0)
     links.new(bsdf.outputs["BSDF"], output.inputs["Surface"])
 
     night_value = nodes.new("ShaderNodeValue")
@@ -534,7 +524,6 @@ def get_or_create_window_material():
     lit_strength.operation = 'MULTIPLY'
     links.new(emission_strength.outputs["Value"], lit_strength.inputs[0])
     links.new(lit_attr.outputs["Fac"], lit_strength.inputs[1])
-    links.new(lit_strength.outputs["Value"], bsdf.inputs["Emission Strength"])
 
     warm_attr = nodes.new("ShaderNodeAttribute")
     warm_attr.location = (-100, -800)
@@ -546,7 +535,7 @@ def get_or_create_window_material():
     light_color.inputs[6].default_value = WINDOW_LIGHT_COOL
     light_color.inputs[7].default_value = WINDOW_LIGHT_WARM
     links.new(warm_attr.outputs["Fac"], light_color.inputs[0])
-    links.new(light_color.outputs[2], bsdf.inputs["Emission Color"])
+    window_mat.build(mat.node_tree, lit_strength.outputs["Value"], light_color.outputs[2])
 
     atmosphere.apply_haze(mat)
     return mat
@@ -626,6 +615,27 @@ def get_or_create_awning_material():
         elements.new(index / len(_AWNING_COLORS)).color = color
     links.new(info.outputs["Random"], ramp.inputs["Fac"])
     links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
+    atmosphere.apply_haze(mat)
+    return mat
+
+
+def get_or_create_stone_material():
+    """Mesh slot 5: plinths, sills, bands, cornices, copings and door
+    surrounds - pale cast stone on every building."""
+    import bpy
+
+    from . import atmosphere, pbr
+
+    existing = bpy.data.materials.get(STONE_MATERIAL_NAME)
+    if existing is not None:
+        return existing
+    mat = bpy.data.materials.new(STONE_MATERIAL_NAME)
+    mat.diffuse_color = STONE_COLOR
+    mat.use_nodes = True
+    bsdf = next(n for n in mat.node_tree.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled")
+    bsdf.inputs["Base Color"].default_value = STONE_COLOR
+    bsdf.inputs["Roughness"].default_value = 0.8
+    pbr.texture_principled(mat, "concrete", 'BOX', world=True)
     atmosphere.apply_haze(mat)
     return mat
 

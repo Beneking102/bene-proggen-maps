@@ -8,6 +8,7 @@ re-points already-spawned Empties at a different detail's source collection
 based on distance from the camera; the geometry for every detail level is
 built once and cached, so LOD switching never rebuilds meshes.
 """
+import math
 import random
 
 from . import foliage, library
@@ -148,6 +149,12 @@ _PART_MATERIALS_BY_KIND = {
     "bench": ("bench",),
     "car": ("car", "car_glass", "car_tyre", "car_light", "car_taillight"),
     "sign": ("sign_pole", "sign_board"),
+    "bush": ("bush_leaf",),
+    "hedge": ("bush_leaf",),
+    "planter": ("fountain_stone", "bush_leaf"),
+    "trash_bin": ("street_metal", "car_tyre"),
+    "hydrant": ("hydrant_red", "car_light"),
+    "bike_rack": ("furniture_metal", "furniture_metal", "car_tyre", "hydrant_red", "bike_blue"),
     "rooftop_unit": ("rooftop_unit",),
     "rooftop_tank": ("furniture_metal", "rooftop_tank"),
     "antenna_mast": ("furniture_metal",),
@@ -182,16 +189,14 @@ def _build_primitive_mesh(name: str, params: dict):
         if conifer:
             leaves = foliage.conifer_crown(r * 1.15, height * 0.82, height * 0.2, 1700, name)
         else:
-            middle = height * 0.55 + r * 0.55
-            if params["canopy_shape"] == "sphere":
-                lobes = [(0.0, 0.0, middle, r), (r * 0.35, -r * 0.25, middle + r * 0.4, r * 0.62)]
-            else:
-                lobes = [(0.0, 0.0, middle, r * 0.85), (r * 0.55, r * 0.35, middle - r * 0.2, r * 0.6),
-                         (-r * 0.5, -r * 0.45, middle - r * 0.25, r * 0.58), (-r * 0.2, r * 0.5, middle + r * 0.3, r * 0.5)]
+            lobes = foliage.crown_lobes(params["canopy_shape"], r, height * 0.55 + r * 0.55, params["seed"])
+            for (x, y, z, _lobe_radius) in lobes[1:-1:2]:       # a branch into every other lobe
+                part_faces.append((0, _add_strut(bm, (0.0, 0.0, height * 0.40), (x * 0.9, y * 0.9, z),
+                                                 params["trunk_radius"] * 0.5, params["trunk_radius"] * 0.2, 5)))
             # A dark core per lobe keeps the sky from showing through the leaf shell.
             for (x, y, z, lobe_radius) in lobes:
                 part_faces.append((1, _add_icosphere(bm, lobe_radius * 0.78, 2, x_offset=x, y_offset=y, z_offset=z)))
-            leaves = foliage.leaf_crown(lobes, 3000, 0.19 * r ** 0.5, name)
+            leaves = foliage.leaf_crown(lobes, 3600, 0.17 * r ** 0.5, name)
         points, leaf_faces, leaf_normals = leaves
         leaf_verts = [bm.verts.new(co) for co in points]
         part_faces.append((1, [bm.faces.new([leaf_verts[i] for i in face]) for face in leaf_faces]))
@@ -199,28 +204,27 @@ def _build_primitive_mesh(name: str, params: dict):
     elif kind == "tree":
         part_faces.append((0, _add_cone(bm, params["trunk_radius"], params["trunk_radius"], params["height"] * 0.4,
                                          max(4, params["segments"] // 2), z_offset=params["height"] * 0.2)))
-        canopy_z = params["height"] * 0.55
-        canopy_shape = params["canopy_shape"]
-        if canopy_shape == "sphere":
-            part_faces.append((1, _add_icosphere(bm, params["canopy_radius"], 1,
-                                                  z_offset=canopy_z + params["canopy_radius"] * 0.6)))
-        elif canopy_shape == "cluster":
-            # 3 overlapping icospheres of different size/offset instead of one
-            # perfect sphere - a cheap way to break up the silhouette so a
-            # row of trees doesn't read as identical balls-on-sticks.
-            r = params["canopy_radius"]
-            lobes = [
-                (0.0, 0.0, r * 0.85, canopy_z + r * 0.55),
-                (r * 0.5, r * 0.35, r * 0.6, canopy_z + r * 0.35),
-                (-r * 0.45, -r * 0.4, r * 0.55, canopy_z + r * 0.3),
-            ]
-            faces = []
-            for dx, dy, lobe_radius, lobe_z in lobes:
-                faces.extend(_add_icosphere(bm, lobe_radius, 1, x_offset=dx, y_offset=dy, z_offset=lobe_z))
-            part_faces.append((1, faces))
+        # The same outline as the leafy tree (its seed: the high mesh's name),
+        # so nothing jumps where the detail distance switches over.
+        height, r = params["height"], params["canopy_radius"]
+        if params["canopy_shape"] == "cone":
+            for i, (low, high, wide) in enumerate(((0.20, 0.56, 1.0), (0.42, 0.78, 0.72), (0.64, 1.03, 0.45))):
+                part_faces.append((1, _add_cone(bm, r * 1.1 * wide, r * 0.12 * (2 - i), height * (high - low),
+                                                params["segments"] + 3, z_offset=height * (low + high) / 2.0)))
         else:
-            part_faces.append((1, _add_cone(bm, params["canopy_radius"], 0.0, params["height"] * 0.6,
-                                             params["segments"], z_offset=canopy_z)))
+            lobes = foliage.crown_lobes(params["canopy_shape"], r, height * 0.55 + r * 0.55, params["seed"])
+            for (x, y, z, lobe_radius) in [lobes[0]] + lobes[1::2]:
+                part_faces.append((1, _add_icosphere(bm, lobe_radius * 1.02, 1, x_offset=x, y_offset=y, z_offset=z)))
+
+    elif kind == "lamp" and params["segments"] > 4:
+        # A lantern: foot, tapered pole, glass between a ring and a cap.
+        r, h, seg = params["pole_radius"], params["height"], params["segments"]
+        for r1, r2, z0, z1 in ((r * 2.6, r * 2.2, -0.15, 0.10), (r * 2.0, r * 1.5, 0.10, 0.62), (r * 1.8, r * 1.8, 0.62, 0.68),
+                               (r, r * 0.75, 0.68, h - 0.24), (0.10, 0.15, h - 0.24, h - 0.19)):
+            part_faces.append((0, _add_cone(bm, r1, r2, z1 - z0, seg, z_offset=(z0 + z1) / 2.0)))
+        part_faces.append((1, _add_cone(bm, 0.13, 0.20, 0.34, seg, z_offset=h - 0.02)))
+        part_faces.append((0, _add_cone(bm, 0.27, 0.07, 0.13, seg, z_offset=h + 0.215)))
+        part_faces.append((0, _add_icosphere(bm, 0.05, 1, z_offset=h + 0.31)))
 
     elif kind == "lamp":
         part_faces.append((0, _add_cone(bm, params["pole_radius"], params["pole_radius"], params["height"],
@@ -260,6 +264,61 @@ def _build_primitive_mesh(name: str, params: dict):
                                          z_offset=params["pole_height"] / 2.0)))
         part_faces.append((1, _add_cube(bm, (params["board_width"], 0.04, params["board_height"]),
                                          z_offset=params["pole_height"])))
+
+    elif kind in ("bush", "hedge", "planter"):
+        leaf_slot, detailed = 0, params["leafy"]
+        if kind == "planter":
+            leaf_slot = 1
+            part_faces.append((0, _add_cube(bm, (1.1, 0.46, 0.50), z_offset=0.22)))
+            part_faces.append((0, _add_cube(bm, (1.18, 0.54, 0.07), z_offset=0.46)))
+            lobes = [(-0.32, 0.0, 0.60, 0.24), (0.03, 0.02, 0.66, 0.28), (0.35, -0.02, 0.58, 0.22)]
+        elif kind == "bush":
+            r = params["radius"]
+            lobes = [(0.0, 0.0, r * 0.55, r * 0.72), (r * 0.5, r * 0.22, r * 0.35, r * 0.5), (-r * 0.42, r * 0.3, r * 0.4, r * 0.5),
+                     (-r * 0.08, -r * 0.5, r * 0.32, r * 0.48)]
+        if kind == "hedge":
+            size = params["size"]
+            core = tuple(axis * (0.86 if detailed else 1.0) for axis in size)
+            part_faces.append((0, _add_cube(bm, core, z_offset=core[2] / 2.0 - 0.25)))
+            leaves = foliage.box_crown(size, -0.25, 900, 0.10, name) if detailed else None
+        else:
+            for (x, y, z, radius) in lobes:
+                part_faces.append((leaf_slot, _add_icosphere(bm, radius * (0.8 if detailed else 1.0), 1,
+                                                             x_offset=x, y_offset=y, z_offset=z)))
+            leaves = foliage.leaf_crown(lobes, 260 if kind == "planter" else 620, 0.09, name) if detailed else None
+        if leaves is not None:
+            points, leaf_faces, leaf_normals = leaves
+            leaf_verts = [bm.verts.new(co) for co in points]
+            part_faces.append((leaf_slot, [bm.faces.new([leaf_verts[i] for i in face]) for face in leaf_faces]))
+
+    elif kind == "trash_bin":
+        seg = params["segments"] + 2
+        part_faces.append((0, _add_cone(bm, 0.17, 0.21, 0.95, seg, z_offset=0.325)))
+        part_faces.append((0, _add_cone(bm, 0.235, 0.235, 0.05, seg, z_offset=0.80)))
+        part_faces.append((1, _add_cone(bm, 0.17, 0.17, 0.012, seg, z_offset=0.827)))
+
+    elif kind == "hydrant":
+        seg = params["segments"]
+        for r1, r2, z0, z1 in ((0.17, 0.17, -0.12, 0.05), (0.10, 0.10, 0.05, 0.55), (0.14, 0.14, 0.50, 0.55), (0.13, 0.05, 0.55, 0.68),
+                               (0.035, 0.035, 0.68, 0.74)):
+            part_faces.append((0, _add_cone(bm, r1, r2, z1 - z0, seg, z_offset=(z0 + z1) / 2.0)))
+        part_faces.append((1, _add_strut(bm, (-0.18, 0.0, 0.38), (0.18, 0.0, 0.38), 0.055, 0.055, seg)))
+        part_faces.append((1, _add_strut(bm, (0.0, 0.0, 0.34), (0.0, -0.19, 0.34), 0.07, 0.07, seg)))
+
+    elif kind == "bike_rack":
+        for x in (-0.9, -0.3, 0.3, 0.9):
+            for a, b in (((x, -0.3, -0.1), (x, -0.3, 0.78)), ((x, 0.3, -0.1), (x, 0.3, 0.78)), ((x, -0.3, 0.76), (x, 0.3, 0.76))):
+                part_faces.append((0, _add_strut(bm, a, b, 0.024, 0.024, 5)))
+        for index, x in enumerate((-0.78, 0.18) if params["segments"] > 4 else ()):
+            for y in (-0.52, 0.52):
+                rim = [(x, y + 0.33 * math.cos(math.tau * i / 12), 0.34 + 0.33 * math.sin(math.tau * i / 12)) for i in range(13)]
+                for a, b in zip(rim, rim[1:]):
+                    part_faces.append((2, _add_strut(bm, a, b, 0.02, 0.02, 4)))
+            for a, b in (((x, -0.52, 0.34), (x, -0.42, 0.86)), ((x, -0.44, 0.74), (x, 0.0, 0.32)), ((x, 0.0, 0.32), (x, 0.18, 0.84)),
+                         ((x, -0.43, 0.78), (x, 0.15, 0.76)), ((x, 0.52, 0.34), (x, 0.15, 0.76)), ((x, 0.52, 0.34), (x, 0.0, 0.32))):
+                part_faces.append((3 + index, _add_strut(bm, a, b, 0.018, 0.018, 5)))
+            part_faces.append((2, _add_strut(bm, (x, 0.06, 0.86), (x, 0.30, 0.86), 0.05, 0.07, 5)))      # saddle
+            part_faces.append((2, _add_strut(bm, (x - 0.24, -0.40, 0.90), (x + 0.24, -0.40, 0.90), 0.015, 0.015, 5)))
 
     elif kind == "rooftop_unit":
         part_faces.append((0, _add_cube(bm, (params["width"], params["depth"], params["height"]),
@@ -357,8 +416,9 @@ def _build_primitive_mesh(name: str, params: dict):
 
     for material_key in _PART_MATERIALS_BY_KIND.get(kind, ("bench",)):
         mesh.materials.append(prop_mat.get_or_create_prop_material(material_key))
-    if leaf_normals:
+    if leaf_normals or kind in ("tree", "bush"):
         mesh.polygons.foreach_set("use_smooth", [True] * len(mesh.polygons))
+    if leaf_normals:
         mesh.normals_split_custom_set_from_vertices(normals)
 
     return mesh
@@ -402,6 +462,19 @@ def _add_cone(bm, radius1, radius2, depth, segments, z_offset=0.0):
     made = bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=max(3, segments),
                            radius1=radius1, radius2=radius2, depth=depth,
                            matrix=Matrix.Translation((0, 0, z_offset)), calc_uvs=True)
+    return _faces_of(made)
+
+
+def _add_strut(bm, start, end, radius1, radius2, segments):
+    """A tapered bar from one point to another."""
+    import bmesh
+    from mathutils import Matrix, Vector
+
+    start, end = Vector(start), Vector(end)
+    axis = end - start
+    matrix = Matrix.Translation((start + end) / 2.0) @ axis.to_track_quat('Z', 'Y').to_matrix().to_4x4()
+    made = bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=max(3, segments), radius1=radius1,
+                                 radius2=radius2, depth=axis.length, matrix=matrix, calc_uvs=True)
     return _faces_of(made)
 
 
