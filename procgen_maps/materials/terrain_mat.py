@@ -82,11 +82,22 @@ def set_terrain_biomes(city_radius: float, snow_z: float = None):
         snow.inputs["From Max"].default_value = snow_z + 1.0
 
 
+def configure_field_ramp(color_ramp):
+    """Fill a ColorRamp with FIELD_TONES (shared with the ground cover's grass)."""
+    color_ramp.interpolation = 'CONSTANT'
+    elements = color_ramp.elements
+    while len(elements) > 1:
+        elements.remove(elements[-1])
+    elements[0].position, elements[0].color = FIELD_TONES[0]
+    for position, color in FIELD_TONES[1:]:
+        elements.new(position).color = color
+
+
 def get_or_create_terrain_material(max_height: float = 40.0, city_radius: float = 300.0):
     """The shared terrain material (created once, see the module docstring)."""
     import bpy
 
-    from . import atmosphere
+    from . import atmosphere, pbr
 
     existing = bpy.data.materials.get(TERRAIN_MATERIAL_NAME)
     if existing is not None:
@@ -183,15 +194,7 @@ def get_or_create_terrain_material(max_height: float = 40.0, city_radius: float 
     forest_fac = attribute("procgen_maps_forest", -1000, 450)
     ramp = new("ShaderNodeValToRGB", -800, 750)
     ramp.name = _FIELD_RAMP_NODE
-    ramp.color_ramp.interpolation = 'CONSTANT'
-    elements = ramp.color_ramp.elements
-    while len(elements) > 1:
-        elements.remove(elements[-1])
-    elements[0].position = FIELD_TONES[0][0]
-    elements[0].color = FIELD_TONES[0][1]
-    for position_value, color in FIELD_TONES[1:]:
-        element = elements.new(position_value)
-        element.color = color
+    configure_field_ramp(ramp.color_ramp)
     links.new(field_tone, ramp.inputs["Fac"])
     # A little of the grass patchiness inside every field so it is not a flat fill.
     field_color = mix_color(map_range(patch, 0.0, 1.0, -0.12, 0.12, x=-600, y=850), ramp.outputs["Color"],
@@ -236,16 +239,31 @@ def get_or_create_terrain_material(max_height: float = 40.0, city_radius: float 
     for index in range(3):
         links.new(speckle_tone, speckle_rgb.inputs[index])
     links.new(speckle_rgb.outputs["Color"], tone.inputs[7])
-    links.new(tone.outputs[2], bsdf.inputs["Base Color"])
+    # Real surface detail: matted grass on the flat, rock on the slopes. The
+    # grass is laid twice at unrelated scales so the tile never shows.
+    rough = map_range(rock_noise, 0.0, 1.0, 0.80, 0.96, x=550, y=-500)
+    tree = mat.node_tree
+    turned = new("ShaderNodeMapping", 500, 500)
+    turned.inputs["Rotation"].default_value = (0.0, 0.0, 0.9)
+    turned.inputs["Scale"].default_value = (0.21, 0.21, 0.21)
+    links.new(position, turned.inputs["Vector"])
+    near_color, near_rough, near_height = pbr.layer(tree, "grass", tone.outputs[2], rough, position)
+    far_color, _far_rough, _far_height = pbr.layer(tree, "grass", tone.outputs[2], rough, turned.outputs["Vector"])
+    rock_color, rock_rough, rock_height = pbr.layer(tree, "rock", tone.outputs[2], rough, position, 'BOX')
+    grass_color = mix_color(0.45, near_color, far_color, x=900, y=400)
+    links.new(mix_color(slope, grass_color, rock_color, x=950, y=200), bsdf.inputs["Base Color"])
 
-    links.new(map_range(rock_noise, 0.0, 1.0, 0.80, 0.96, x=550, y=-500), bsdf.inputs["Roughness"])
+    def blend(a, b):
+        return math('ADD', math('MULTIPLY', a, math('SUBTRACT', 1.0, slope)), math('MULTIPLY', b, slope))
+
+    links.new(blend(near_rough, rock_rough), bsdf.inputs["Roughness"])
 
     bump_noise = noise(position, 12.0, detail=6.0, roughness=0.65, x=350, y=-700)
     bump = new("ShaderNodeBump", 750, -600)
     bump.inputs["Strength"].default_value = 0.22
     bump.inputs["Distance"].default_value = 0.15
     links.new(bump_noise, bump.inputs["Height"])
-    links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+    links.new(pbr.bump(tree, blend(near_height, rock_height), bump.outputs["Normal"], 0.6), bsdf.inputs["Normal"])
 
     atmosphere.apply_haze(mat)
     return mat

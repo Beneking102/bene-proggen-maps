@@ -6,7 +6,38 @@ messages. Presets/seeds are noted so any image can be reproduced exactly.
 
 ---
 
-## v0.15.0 — Polish and release (current)
+## v0.16.0 — Graphics (current)
+
+Procedural instancing, PBR textures, planar reflections, emissive bloom,
+volumetric light and color grading. What each one does is in
+`CHANGELOG.md`, how they are built in `ARCHITECTURE.md`.
+
+All stills: Kleinstadt, seed 7, 1280x720, Cycles on the GPU.
+
+**v0.15 (left) and v0.16 (right), same map and cameras, each with its own default settings:**
+![Before and after](docs/progression/v0.16.0-before-after.jpg)
+
+**Street by day - brick, concrete and asphalt textures, instanced grass, new trees:**
+![Street by day](docs/progression/v0.16.0-street-day.png)
+
+**The same street at night - the lamps light the city for the first time, with bloom:**
+![Street at night](docs/progression/v0.16.0-street-night.png)
+
+**Rain level - puddles, wet asphalt, light in the fog:**
+![Rain](docs/progression/v0.16.0-rain-night.png)
+
+**Cinematic level at golden hour - volumetric light and grading:**
+![Golden hour](docs/progression/v0.16.0-golden-hour.png)
+
+**River - the bridge deck no longer covers the road:**
+![River](docs/progression/v0.16.0-river.png)
+
+**Overview at night:**
+![Overview at night](docs/progression/v0.16.0-overview-night.png)
+
+---
+
+## v0.15.0 — Polish and release
 
 The release that makes the map look like a place. v0.14's country road
 ran through a pale beige plain that ended in a cliff against a grey

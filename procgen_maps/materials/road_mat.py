@@ -34,93 +34,8 @@ CROSSWALK_START = 0.4        # meters past the fan edge
 CROSSWALK_END = 3.2
 CROSSWALK_STRIPE = 1.0       # meters; 0.5 painted, 0.5 gap
 
-from . import atmosphere  # noqa: E402  (pure module, no bpy at import time)
-
-
-class _NodeBuilder:
-    """Tiny helper so the marking logic below reads like arithmetic instead
-    of thirty near-identical nodes.new()/links.new() blocks."""
-
-    def __init__(self, node_tree):
-        self.nodes = node_tree.nodes
-        self.links = node_tree.links
-        self._x = -2200
-        self._y = 0
-
-    def _place(self, node):
-        node.location = (self._x, self._y)
-        self._y -= 180
-        if self._y < -2600:
-            self._y = 0
-            self._x += 220
-        return node
-
-    def _plug(self, socket, value):
-        if isinstance(value, (int, float)):
-            socket.default_value = float(value)
-        else:
-            self.links.new(value, socket)
-
-    def math(self, op, a, b=0.0, c=None):
-        node = self._place(self.nodes.new("ShaderNodeMath"))
-        node.operation = op
-        self._plug(node.inputs[0], a)
-        self._plug(node.inputs[1], b)
-        if c is not None:
-            self._plug(node.inputs[2], c)
-        return node.outputs[0]
-
-    def new(self, bl_idname):
-        return self._place(self.nodes.new(bl_idname))
-
-    def attribute(self, name):
-        node = self.new("ShaderNodeAttribute")
-        # Per-face mesh attributes (generators/city/streets.py writes them),
-        # not object properties: the whole network is one object since v0.12.
-        node.attribute_type = 'GEOMETRY'
-        node.attribute_name = name
-        return node.outputs["Fac"]
-
-    def uv(self, name):
-        node = self.new("ShaderNodeUVMap")
-        node.uv_map = name
-        sep = self.new("ShaderNodeSeparateXYZ")
-        self.links.new(node.outputs["UV"], sep.inputs["Vector"])
-        return sep.outputs["X"], sep.outputs["Y"]
-
-    def noise(self, vector, scale, detail=2.0, roughness=0.5):
-        node = self.new("ShaderNodeTexNoise")
-        node.inputs["Scale"].default_value = scale
-        node.inputs["Detail"].default_value = detail
-        node.inputs["Roughness"].default_value = roughness
-        if vector is not None:
-            self.links.new(vector, node.inputs["Vector"])
-        return node.outputs["Fac"]
-
-    def mix_color(self, fac, color_a, color_b):
-        node = self.new("ShaderNodeMix")
-        node.data_type = 'RGBA'
-        node.blend_type = 'MIX'
-        self._plug(node.inputs[0], fac)
-        for index, value in ((6, color_a), (7, color_b)):
-            if isinstance(value, tuple):
-                node.inputs[index].default_value = value
-            else:
-                self.links.new(value, node.inputs[index])
-        return node.outputs[2]
-
-    def map_range(self, value, from_min, from_max, to_min, to_max):
-        node = self.new("ShaderNodeMapRange")
-        self._plug(node.inputs["Value"], value)
-        node.inputs["From Min"].default_value = from_min
-        node.inputs["From Max"].default_value = from_max
-        node.inputs["To Min"].default_value = to_min
-        node.inputs["To Max"].default_value = to_max
-        return node.outputs["Result"]
-
-    def band(self, value, center, half_width):
-        """1 where |value - center| < half_width, else 0."""
-        return self.math('LESS_THAN', self.math('ABSOLUTE', self.math('SUBTRACT', value, center)), half_width)
+from . import atmosphere, pbr, wetness  # noqa: E402  (pure modules, no bpy at import time)
+from .node_builder import NodeBuilder  # noqa: E402
 
 
 def get_or_create_road_material():
@@ -136,7 +51,7 @@ def get_or_create_road_material():
     mat.use_nodes = True
     tree = mat.node_tree
     tree.nodes.clear()
-    nb = _NodeBuilder(tree)
+    nb = NodeBuilder(tree)
 
     output = tree.nodes.new("ShaderNodeOutputMaterial")
     output.location = (600, 0)
@@ -195,19 +110,22 @@ def get_or_create_road_material():
                                  (0.030, 0.030, 0.033, 1.0), (0.085, 0.085, 0.09, 1.0))
 
     base_color = nb.mix_color(markings, asphalt_color, marking_color)
-    tree.links.new(base_color, bsdf.inputs["Base Color"])
 
     # Paint is smoother than aggregate: lerp roughness toward 0.55 on markings.
     asphalt_roughness = nb.map_range(grain, 0.0, 1.0, 0.68, 0.9)
     roughness = nb.math('ADD', nb.math('MULTIPLY', asphalt_roughness, nb.math('SUBTRACT', 1.0, markings)),
                         nb.math('MULTIPLY', markings, 0.55))
+    # The aggregate shows through paint and tar alike.
+    color, roughness, height = pbr.layer(tree, "asphalt", base_color, roughness, pbr.position(tree))
+    tree.links.new(color, bsdf.inputs["Base Color"])
     tree.links.new(roughness, bsdf.inputs["Roughness"])
 
     bump = nb.new("ShaderNodeBump")
     bump.inputs["Strength"].default_value = 0.12
     bump.inputs["Distance"].default_value = 0.02
     tree.links.new(grain, bump.inputs["Height"])
-    tree.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+    tree.links.new(pbr.bump(tree, height, bump.outputs["Normal"], 0.7), bsdf.inputs["Normal"])
+    wetness.apply(mat)
     atmosphere.apply_haze(mat)
     return mat
 
@@ -225,7 +143,7 @@ def get_or_create_sidewalk_material():
     mat.use_nodes = True
     tree = mat.node_tree
     tree.nodes.clear()
-    nb = _NodeBuilder(tree)
+    nb = NodeBuilder(tree)
 
     output = tree.nodes.new("ShaderNodeOutputMaterial")
     output.location = (600, 0)
@@ -246,13 +164,16 @@ def get_or_create_sidewalk_material():
     tone = nb.math('MULTIPLY', nb.map_range(grain, 0.0, 1.0, 0.85, 1.15), nb.map_range(patches, 0.0, 1.0, 0.8, 1.15))
     tone = nb.math('MULTIPLY', tone, nb.math('SUBTRACT', 1.0, nb.math('MULTIPLY', joints, 0.45)))
     color = nb.mix_color(nb.map_range(tone, 0.6, 1.3, 0.0, 1.0), (0.26, 0.25, 0.24, 1.0), (0.58, 0.57, 0.54, 1.0))
+    color, roughness, height = pbr.layer(tree, "concrete", color, nb.map_range(grain, 0.0, 1.0, 0.75, 0.95),
+                                         pbr.position(tree), 'BOX')
     tree.links.new(color, bsdf.inputs["Base Color"])
-    tree.links.new(nb.map_range(grain, 0.0, 1.0, 0.75, 0.95), bsdf.inputs["Roughness"])
+    tree.links.new(roughness, bsdf.inputs["Roughness"])
 
     bump = nb.new("ShaderNodeBump")
     bump.inputs["Strength"].default_value = 0.2
     bump.inputs["Distance"].default_value = 0.02
     tree.links.new(nb.math('SUBTRACT', grain, joints), bump.inputs["Height"])
-    tree.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+    tree.links.new(pbr.bump(tree, height, bump.outputs["Normal"], 0.6), bsdf.inputs["Normal"])
+    wetness.apply(mat)
     atmosphere.apply_haze(mat)
     return mat

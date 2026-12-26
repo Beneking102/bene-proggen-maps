@@ -10,7 +10,7 @@ built once and cached, so LOD switching never rebuilds meshes.
 """
 import random
 
-from . import library
+from . import foliage, library
 from ..materials import prop_mat
 
 _source_collection_cache = {}  # (asset_id, detail) -> bpy.types.Collection (never linked into the scene)
@@ -20,8 +20,9 @@ _TREE_SWAY_AMPLITUDE_RANGE = (0.012, 0.027)  # radians; ~0.7-1.5 degrees, subtle
 
 
 def spawn(asset_id: str, location, rotation_z: float = 0.0, scale: float = 1.0,
-          detail: str = "high", collection=None):
-    """Create one Instance-Collection Empty of `asset_id` at `location`. Returns the Empty object."""
+          detail: str = "high", collection=None, sway: bool = True):
+    """Create one Instance-Collection Empty of `asset_id` at `location`. Returns the Empty object.
+    Trees get wind drivers unless `sway` is off (assets/scatter.py's exports)."""
     import bpy
 
     source_collection = _get_or_build_instance_source(asset_id, detail)
@@ -38,7 +39,7 @@ def spawn(asset_id: str, location, rotation_z: float = 0.0, scale: float = 1.0,
     target = collection if collection is not None else bpy.context.scene.collection
     target.objects.link(empty)
 
-    if library.get_asset(asset_id).category == "tree":
+    if sway and library.get_asset(asset_id).category == "tree":
         _add_tree_sway_drivers(empty)
 
     return empty
@@ -103,9 +104,7 @@ def _get_or_build_instance_source(asset_id: str, detail: str):
     except ReferenceError:
         pass   # the cached collection was removed behind our back (orphan purge, file reload): rebuild
 
-    asset_def = library.get_asset(asset_id)
-    params = asset_def.builder(detail)
-    mesh = _build_primitive_mesh(f"ProcgenMaps_Asset_{asset_id}_{detail}", params)
+    mesh = get_or_build_mesh(asset_id, detail)
     master_obj = bpy.data.objects.new(f"ProcgenMaps_AssetMaster_{asset_id}_{detail}", mesh)
 
     source_collection = bpy.data.collections.new(f"ProcgenMaps_AssetSrc_{asset_id}_{detail}")
@@ -115,11 +114,39 @@ def _get_or_build_instance_source(asset_id: str, detail: str):
     return source_collection
 
 
+def release_sources(keys):
+    """Drop source collections that were only built for an export."""
+    import bpy
+
+    for key in keys:
+        source = _source_collection_cache.pop(key, None)
+        try:
+            masters = list(source.objects) if source is not None else []
+            meshes = [master.data for master in masters]
+            bpy.data.batch_remove(masters)
+            bpy.data.batch_remove([mesh for mesh in meshes if mesh is not None and mesh.users == 0])
+            if source is not None:
+                bpy.data.collections.remove(source)
+        except ReferenceError:
+            pass    # already gone
+
+
+def get_or_build_mesh(asset_id: str, detail: str):
+    """The shared mesh of (asset_id, detail), built on first use."""
+    import bpy
+
+    name = f"ProcgenMaps_Asset_{asset_id}_{detail}"
+    existing = bpy.data.meshes.get(name)
+    if existing is not None:
+        return existing
+    return _build_primitive_mesh(name, library.get_asset(asset_id).builder(detail))
+
+
 _PART_MATERIALS_BY_KIND = {
     "tree": ("tree_trunk", "tree_canopy"),
     "lamp": ("lamp_pole", "lamp_head"),
     "bench": ("bench",),
-    "car": ("car",),
+    "car": ("car", "car_glass", "car_tyre", "car_light", "car_taillight"),
     "sign": ("sign_pole", "sign_board"),
     "rooftop_unit": ("rooftop_unit",),
     "rooftop_tank": ("furniture_metal", "rooftop_tank"),
@@ -144,8 +171,32 @@ def _build_primitive_mesh(name: str, params: dict):
     bm = bmesh.new()
     kind = params["kind"]
     part_faces = []  # list of (material_index, [BMFace, ...]) in build order
+    leaf_verts, leaf_normals = [], []   # BMVerts of the leaves and their custom normals (detailed trees only)
 
-    if kind == "tree":
+    if kind == "tree" and params["leafy"]:
+        height, r = params["height"], params["canopy_radius"]
+        conifer = params["canopy_shape"] == "cone"
+        part_faces.append((0, _add_cone(bm, params["trunk_radius"] * 1.25, params["trunk_radius"] * (0.15 if conifer else 0.6),
+                                         height * (0.95 if conifer else 0.62), params["segments"],
+                                         z_offset=height * (0.475 if conifer else 0.31))))
+        if conifer:
+            leaves = foliage.conifer_crown(r * 1.15, height * 0.82, height * 0.2, 1700, name)
+        else:
+            middle = height * 0.55 + r * 0.55
+            if params["canopy_shape"] == "sphere":
+                lobes = [(0.0, 0.0, middle, r), (r * 0.35, -r * 0.25, middle + r * 0.4, r * 0.62)]
+            else:
+                lobes = [(0.0, 0.0, middle, r * 0.85), (r * 0.55, r * 0.35, middle - r * 0.2, r * 0.6),
+                         (-r * 0.5, -r * 0.45, middle - r * 0.25, r * 0.58), (-r * 0.2, r * 0.5, middle + r * 0.3, r * 0.5)]
+            # A dark core per lobe keeps the sky from showing through the leaf shell.
+            for (x, y, z, lobe_radius) in lobes:
+                part_faces.append((1, _add_icosphere(bm, lobe_radius * 0.78, 2, x_offset=x, y_offset=y, z_offset=z)))
+            leaves = foliage.leaf_crown(lobes, 3000, 0.19 * r ** 0.5, name)
+        points, leaf_faces, leaf_normals = leaves
+        leaf_verts = [bm.verts.new(co) for co in points]
+        part_faces.append((1, [bm.faces.new([leaf_verts[i] for i in face]) for face in leaf_faces]))
+
+    elif kind == "tree":
         part_faces.append((0, _add_cone(bm, params["trunk_radius"], params["trunk_radius"], params["height"] * 0.4,
                                          max(4, params["segments"] // 2), z_offset=params["height"] * 0.2)))
         canopy_z = params["height"] * 0.55
@@ -184,10 +235,25 @@ def _build_primitive_mesh(name: str, params: dict):
                                              z_offset=params["height"], y_offset=-params["depth"] / 2.0)))
 
     elif kind == "car":
-        part_faces.append((0, _add_cube(bm, (params["length"], params["width"], params["height"] * 0.55),
-                                         z_offset=params["height"] * 0.3)))
-        part_faces.append((0, _add_cube(bm, (params["length"] * 0.55, params["width"] * 0.9, params["height"] * 0.5),
-                                         z_offset=params["height"] * 0.75)))
+        length, width, height = params["length"], params["width"], params["height"]
+        # Side profiles (x, z) as fractions of length and height, extruded across the width.
+        body = ((-0.50, 0.18), (0.49, 0.18), (0.50, 0.42), (0.46, 0.52), (0.20, 0.62), (-0.34, 0.65), (-0.49, 0.60))
+        cabin = ((-0.36, 0.63), (0.21, 0.61), (0.06, 0.97), (-0.24, 1.0))
+        part_faces.append((0, _add_prism(bm, [(x * length, z * height) for x, z in body], width, width * 0.94)))
+        part_faces.append((1, _add_prism(bm, [(x * length, z * height) for x, z in cabin], width * 0.88, width * 0.72)))
+        part_faces.append((0, _add_prism(bm, [(x * length, z * height) for x, z in
+                                               ((-0.235, 0.985), (0.055, 0.955), (0.05, 1.0), (-0.23, 1.03))],
+                                          width * 0.74, width * 0.70)))
+        for sx in (-0.31, 0.31):
+            for side in (-1.0, 1.0):
+                part_faces.append((2, _add_wheel(bm, sx * length, side * width * 0.44, height * 0.23, 0.2,
+                                                  params["segments"] + 4)))
+        for x, slot in ((0.488, 3), (-0.492, 4)):
+            for side in (-1.0, 1.0):
+                lens = _add_cube(bm, (0.05, width * 0.22, height * 0.09), z_offset=height * 0.47, y_offset=side * width * 0.34)
+                for vert in {vert for face in lens for vert in face.verts}:
+                    vert.co.x += x * length
+                part_faces.append((slot, lens))
 
     elif kind == "sign":
         part_faces.append((0, _add_cone(bm, 0.04, 0.04, params["pole_height"], 6,
@@ -280,37 +346,72 @@ def _build_primitive_mesh(name: str, params: dict):
             face.material_index = material_index
 
     bm.normal_update()
+    bm.verts.index_update()
+    # A zero vector keeps a vertex's own normal (trunk and core).
+    normals = [(0.0, 0.0, 0.0)] * len(bm.verts)
+    for vert, normal in zip(leaf_verts, leaf_normals):
+        normals[vert.index] = normal
     mesh = bpy.data.meshes.new(name)
     bm.to_mesh(mesh)
     bm.free()
 
-    for material_key in _PART_MATERIALS_BY_KIND.get(kind, ("car",)):
+    for material_key in _PART_MATERIALS_BY_KIND.get(kind, ("bench",)):
         mesh.materials.append(prop_mat.get_or_create_prop_material(material_key))
+    if leaf_normals:
+        mesh.polygons.foreach_set("use_smooth", [True] * len(mesh.polygons))
+        mesh.normals_split_custom_set_from_vertices(normals)
 
     return mesh
+
+
+def _faces_of(made):
+    """The faces of a bmesh.ops.create_* result, found through its own
+    vertices. (Slicing `bm.faces` from the old count on is wrong: elements
+    freed during a subdivision are reused, so new faces can come first.)"""
+    return list(dict.fromkeys(face for vert in made["verts"] for face in vert.link_faces))
+
+
+def _add_prism(bm, profile, width_bottom, width_top):
+    """Extrude an (x, z) outline across y, tapering from bottom to top."""
+    low, high = min(z for _x, z in profile), max(z for _x, z in profile)
+    rings = []
+    for side in (-0.5, 0.5):
+        rings.append([bm.verts.new((x, side * (width_bottom + (width_top - width_bottom) * (z - low) / (high - low)), z))
+                      for x, z in profile])
+    faces = [bm.faces.new(rings[0]), bm.faces.new(list(reversed(rings[1])))]
+    count = len(profile)
+    for i in range(count):
+        j = (i + 1) % count
+        faces.append(bm.faces.new((rings[0][j], rings[0][i], rings[1][i], rings[1][j])))
+    return faces
+
+
+def _add_wheel(bm, x, y, radius, width, segments):
+    import bmesh
+    from mathutils import Matrix
+
+    made = bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=segments, radius1=radius, radius2=radius, depth=width,
+                          matrix=Matrix.Translation((x, y, radius)) @ Matrix.Rotation(1.5707963, 4, 'X'), calc_uvs=False)
+    return _faces_of(made)
 
 
 def _add_cone(bm, radius1, radius2, depth, segments, z_offset=0.0):
     import bmesh
     from mathutils import Matrix
 
-    before = len(bm.faces)
-    bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=max(3, segments),
+    made = bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=max(3, segments),
                            radius1=radius1, radius2=radius2, depth=depth,
                            matrix=Matrix.Translation((0, 0, z_offset)), calc_uvs=True)
-    bm.faces.ensure_lookup_table()
-    return list(bm.faces[before:])
+    return _faces_of(made)
 
 
 def _add_icosphere(bm, radius, subdivisions, z_offset=0.0, x_offset=0.0, y_offset=0.0):
     import bmesh
     from mathutils import Matrix
 
-    before = len(bm.faces)
-    bmesh.ops.create_icosphere(bm, subdivisions=subdivisions, radius=radius,
+    made = bmesh.ops.create_icosphere(bm, subdivisions=subdivisions, radius=radius,
                                 matrix=Matrix.Translation((x_offset, y_offset, z_offset)), calc_uvs=True)
-    bm.faces.ensure_lookup_table()
-    return list(bm.faces[before:])
+    return _faces_of(made)
 
 
 def _add_cube(bm, size, z_offset=0.0, y_offset=0.0):
@@ -319,7 +420,5 @@ def _add_cube(bm, size, z_offset=0.0, y_offset=0.0):
 
     sx, sy, sz = size
     matrix = Matrix.Translation((0, y_offset, z_offset)) @ Matrix.Diagonal((sx, sy, sz, 1.0))
-    before = len(bm.faces)
-    bmesh.ops.create_cube(bm, size=1.0, matrix=matrix, calc_uvs=True)
-    bm.faces.ensure_lookup_table()
-    return list(bm.faces[before:])
+    made = bmesh.ops.create_cube(bm, size=1.0, matrix=matrix, calc_uvs=True)
+    return _faces_of(made)

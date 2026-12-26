@@ -8,7 +8,9 @@ import math
 
 import bpy
 
+from ..config.graphics import GRAPHICS_LEVELS
 from ..config.presets import PRESETS
+from ..rendering.grading import GRADES
 from ..utils._registry import register_classes, unregister_classes
 from . import operators, panels
 
@@ -37,14 +39,25 @@ def _on_lighting_preset_update(self, context):
     operators.apply_lighting_preset(context, self.lighting_preset)
 
 
+def _on_graphics_update(self, context):
+    operators.apply_graphics(context)
+
+
+def _on_graphics_level_update(self, context):
+    operators.apply_graphics_level(context, self.graphics_level)
+
+
+_GRADE_ITEMS = [(key, grade.label, grade.description) for key, grade in GRADES.items()]
+_BALANCED = GRAPHICS_LEVELS["BALANCED"]
+
 # Lighting presets: (sun elevation rad, sun rotation rad, world strength, film exposure EV).
 # The procedural sky is physically bright, so every daytime preset carries a
 # negative exposure; the showcase render and the viewport both use it.
 LIGHTING_PRESETS = {
-    "MIDDAY": (1.05, 2.4, 1.0, -2.9),
-    "AFTERNOON": (0.6, 2.4, 1.0, -2.7),
-    "GOLDEN_HOUR": (0.12, 3.6, 1.0, -1.6),
-    "OVERCAST_SOFT": (0.75, 2.4, 0.35, -1.4),
+    "MIDDAY": (1.05, 2.4, 1.0, -4.1),
+    "AFTERNOON": (0.6, 2.4, 1.0, -3.9),
+    "GOLDEN_HOUR": (0.12, 3.6, 1.0, -2.2),
+    "OVERCAST_SOFT": (0.75, 2.4, 0.35, -2.4),
 }
 
 # The dynamic enum's item tuples must outlive the callback (Blender keeps
@@ -139,7 +152,7 @@ class ProcgenMapsSettings(bpy.types.PropertyGroup):
         name="Window Glow", default=0.35, min=0.0, max=5.0, update=_on_window_emission_update,
         description="Emission strength of the lit window panes in night mode")
     street_lamp_energy: bpy.props.FloatProperty(
-        name="Street Lamp Energy", default=1200.0, min=0.0, max=5000.0, update=_on_street_lamp_energy_update,
+        name="Street Lamp Energy", default=350.0, min=0.0, max=5000.0, update=_on_street_lamp_energy_update,
         description="Power (W) of the point light at every street lamp in night mode")
     lighting_preset: bpy.props.EnumProperty(
         name="Lighting Preset",
@@ -157,13 +170,75 @@ class ProcgenMapsSettings(bpy.types.PropertyGroup):
         description="Aerial perspective: how strongly distant geometry fades toward the sky color",
         update=_on_sun_setting_update)
     exposure_day: bpy.props.FloatProperty(
-        name="Exposure (Day)", default=-2.7, min=-8.0, max=4.0,
+        name="Exposure (Day)", default=-3.9, min=-8.0, max=4.0,
         description="Film exposure (EV) applied in day mode",
         update=_on_sun_setting_update)
     exposure_night: bpy.props.FloatProperty(
         name="Exposure (Night)", default=1.0, min=-8.0, max=4.0,
         description="Film exposure (EV) applied in night mode",
         update=_on_sun_setting_update)
+
+    # Graphics (Graphics panel). Everything but `instancing` retunes the
+    # scene live; the defaults are the BALANCED level.
+    graphics_level: bpy.props.EnumProperty(
+        name="Quality", default="BALANCED", update=_on_graphics_level_update,
+        items=(("PERFORMANCE", "Performance", "No ground cover, reflections or fog; small textures"),
+               ("BALANCED", "Balanced", "Ground cover, 1K textures, river reflections, light bloom (the default look)"),
+               ("CINEMATIC", "Cinematic", "Dense ground cover, 2K textures, volumetric light, film look"),
+               ("RAIN", "Rain", "Wet reflecting streets, volumetric light and strong bloom; best with Night Mode")),
+        description="Sets all graphics options together; each stays editable afterwards")
+    instancing: bpy.props.BoolProperty(
+        name="Instancing", default=True,
+        description="Place all trees, cars and benches through one Geometry Nodes object instead of thousands of "
+                    "single objects: faster to generate and to view, and the basis of the ground cover (applies on the next Generate)")
+    lod_distance: bpy.props.FloatProperty(
+        name="Detail Distance", default=_BALANCED["lod_distance"], min=0.0, soft_max=1000.0, subtype='DISTANCE',
+        update=_on_graphics_update,
+        description="Distance from the camera up to which trees show their individual leaves")
+    ground_cover: bpy.props.BoolProperty(
+        name="Ground Cover", default=True, update=_on_graphics_update,
+        description="Grass, flowers, ferns and stones around the camera, never on roads or in buildings")
+    cover_density: bpy.props.FloatProperty(
+        name="Density", default=_BALANCED["cover_density"], min=0.0, max=8.0, soft_max=3.0, update=_on_graphics_update,
+        description="Ground cover density (1 = about 16 plants per square meter next to the camera)")
+    cover_distance: bpy.props.FloatProperty(
+        name="Distance", default=_BALANCED["cover_distance"], min=1.0, soft_max=300.0, subtype='DISTANCE',
+        update=_on_graphics_update, description="Distance from the camera at which the ground cover has thinned out")
+    pbr_strength: bpy.props.FloatProperty(
+        name="PBR Detail", default=1.0, min=0.0, max=1.0, update=_on_graphics_update,
+        description="Surface textures (color, roughness, relief, occlusion) on every material; 0 = flat colors")
+    pbr_resolution: bpy.props.EnumProperty(
+        name="Texture Size", default="1024", update=_on_graphics_update,
+        items=(("512", "512", "512 px per tile"), ("1024", "1K", "1024 px per tile"), ("2048", "2K", "2048 px per tile")),
+        description="Resolution of the generated textures")
+    wetness: bpy.props.FloatProperty(
+        name="Wetness", default=0.0, min=0.0, max=1.0, update=_on_graphics_update,
+        description="Rain: dark, glossy streets with reflecting puddles")
+    planar_reflections: bpy.props.BoolProperty(
+        name="Planar Reflections", default=True, update=_on_graphics_update,
+        description="Mirror probes on the river and on wet roads near the camera (EEVEE; Cycles always reflects)")
+    bloom_strength: bpy.props.FloatProperty(
+        name="Bloom", default=_BALANCED["bloom_strength"], min=0.0, max=1.0, update=_on_graphics_update,
+        description="Glow around bright lights: lit windows, street lamps, traffic lights, sun glints")
+    bloom_threshold: bpy.props.FloatProperty(
+        name="Threshold", default=1.6, min=0.0, soft_max=10.0, update=_on_graphics_update,
+        description="Displayed brightness above which a pixel glows (1 = a white surface)")
+    bloom_size: bpy.props.FloatProperty(
+        name="Size", default=0.5, min=0.0, max=1.0, update=_on_graphics_update,
+        description="How far the glow spreads")
+    volumetric_strength: bpy.props.FloatProperty(
+        name="Volumetric Light", default=0.0, min=0.0, max=1.0, update=_on_graphics_update,
+        description="Fog that catches light: sun shafts by day, light cones under street lamps at night. "
+                    "Costs render time")
+    grading_preset: bpy.props.EnumProperty(
+        name="Look", items=_GRADE_ITEMS, default="NATURAL", update=_on_graphics_update,
+        description="Color grading look (also exported as a LUT for game engines)")
+    grading_strength: bpy.props.FloatProperty(
+        name="Look Strength", default=1.0, min=0.0, max=1.0, update=_on_graphics_update,
+        description="Blends the color grading look in")
+    vignette: bpy.props.FloatProperty(
+        name="Vignette", default=_BALANCED["vignette"], min=0.0, max=1.0, update=_on_graphics_update,
+        description="Darkens the corners of the image")
 
     # Custom presets (config/user_presets.py): JSON files in the user config dir.
     user_preset_name: bpy.props.StringProperty(
@@ -194,6 +269,10 @@ class ProcgenMapsSettings(bpy.types.PropertyGroup):
         name="LODs", default=True,
         description="Every building becomes <name>/<name>_LOD0 (full facade) + _LOD1 (box), every prop "
                     "instance expands to its high and low detail meshes as _LOD0/_LOD1")
+    export_materials: bpy.props.BoolProperty(
+        name="PBR Materials", default=True,
+        description="Convert the procedural shaders to textured glTF materials (color, roughness, normal map, "
+                    "tiled UVs) that every engine can show")
     export_walkable: bpy.props.BoolProperty(
         name="Walkable Ground", default=True,
         description="One navmesh-friendly mesh per map: downsampled terrain + streets + park paths "
@@ -216,6 +295,12 @@ class ProcgenMapsSettings(bpy.types.PropertyGroup):
         name="Samples", default=128, min=1, max=4096,
         description="Cycles samples per pixel for the showcase/interior renders (denoised, so 64-256 "
                     "is plenty; lower it for quick previews)")
+
+    showcase_device: bpy.props.EnumProperty(
+        name="Device", default="CPU",
+        items=(("CPU", "CPU", "Works everywhere, same result on every machine"),
+               ("GPU", "GPU", "Much faster on a supported graphics card; falls back to the CPU without one")),
+        description="What renders the showcase and interior images")
 
     stat_objects: bpy.props.IntProperty(name="Objects", default=0, description="Objects created by the last generate")
     stat_vertices: bpy.props.IntProperty(name="Vertices", default=0, description="Mesh vertices created by the last generate")

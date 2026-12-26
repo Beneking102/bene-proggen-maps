@@ -177,8 +177,32 @@ def ensure_showcase_sun(night_mode: bool, energy_day=2.0, energy_night=0.08,
 DEFAULT_SHOWCASE_SAMPLES = 128
 
 
-def configure_render_settings(resolution=(3840, 2160), samples=DEFAULT_SHOWCASE_SAMPLES):
-    """Cycles on the CPU, with adaptive sampling and OpenImageDenoise.
+def _enable_gpu(scene) -> bool:
+    """Switch Cycles to the first GPU backend with a device (for this
+    session only, preferences are not saved). False if there is none."""
+    import bpy
+
+    addon = bpy.context.preferences.addons.get("cycles")
+    if addon is None:
+        return False
+    preferences = addon.preferences
+    for backend in ('OPTIX', 'CUDA', 'HIP', 'METAL', 'ONEAPI'):
+        try:
+            preferences.compute_device_type = backend
+            preferences.get_devices()
+        except (TypeError, RuntimeError):
+            continue
+        devices = [d for d in preferences.devices if d.type == backend]
+        if devices:
+            for device in preferences.devices:
+                device.use = device.type == backend
+            scene.cycles.device = 'GPU'
+            return True
+    return False
+
+
+def configure_render_settings(resolution=(3840, 2160), samples=DEFAULT_SHOWCASE_SAMPLES, device='CPU'):
+    """Cycles, by default on the CPU, with adaptive sampling and OpenImageDenoise.
 
     This used to be EEVEE Next. EEVEE is a rasterizer that needs a live GPU/
     OpenGL context even for `blender --background` renders, and on a
@@ -199,7 +223,8 @@ def configure_render_settings(resolution=(3840, 2160), samples=DEFAULT_SHOWCASE_
     scene = bpy.context.scene
     scene.render.engine = 'CYCLES'
     cycles = scene.cycles
-    cycles.device = 'CPU'
+    if device != 'GPU' or not _enable_gpu(scene):
+        cycles.device = 'CPU'
     cycles.samples = max(1, int(samples))
     cycles.use_adaptive_sampling = True
     cycles.use_denoising = True
@@ -222,16 +247,16 @@ def configure_render_settings(resolution=(3840, 2160), samples=DEFAULT_SHOWCASE_
     scene.render.image_settings.compression = 60
 
 
-def render_showcase(filepath, resolution=(3840, 2160), samples=DEFAULT_SHOWCASE_SAMPLES):
-    """Render a still to `filepath` with the showcase settings (Cycles CPU, denoised)."""
+def render_showcase(filepath, resolution=(3840, 2160), samples=DEFAULT_SHOWCASE_SAMPLES, device='CPU'):
+    """Render a still to `filepath` with the showcase settings (Cycles, denoised)."""
     import bpy
 
-    configure_render_settings(resolution=resolution, samples=samples)
+    configure_render_settings(resolution=resolution, samples=samples, device=device)
     bpy.context.scene.render.filepath = filepath
     bpy.ops.render.render(write_still=True)
 
 
-def render_interior_view(filepath, resolution=(1920, 1080), samples=DEFAULT_SHOWCASE_SAMPLES):
+def render_interior_view(filepath, resolution=(1920, 1080), samples=DEFAULT_SHOWCASE_SAMPLES, device='CPU'):
     """Interior-through-glass shots need genuine ray tracing: a room whose
     only visibility is through the very window being looked through has no
     other screen-space data for a rasterizer's screen-space transmission to
@@ -243,6 +268,6 @@ def render_interior_view(filepath, resolution=(1920, 1080), samples=DEFAULT_SHOW
     the 4K showcase because it is a single close-up building shot."""
     import bpy
 
-    configure_render_settings(resolution=resolution, samples=samples)
+    configure_render_settings(resolution=resolution, samples=samples, device=device)
     bpy.context.scene.render.filepath = filepath
     bpy.ops.render.render(write_still=True)

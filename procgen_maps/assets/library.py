@@ -35,6 +35,7 @@ def _tree_builder(trunk_radius, canopy_radius, height, canopy_shape):
             "height": height,
             "canopy_shape": canopy_shape,
             "segments": _SEGMENTS_BY_DETAIL[detail],
+            "leafy": detail == "high",    # real leaves up close, a plain volume from afar
         }
     return builder
 

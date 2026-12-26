@@ -331,7 +331,7 @@ def validate_scene(terrain_params=None, report: ValidationReport = None) -> Vali
     regenerate. Adds to `report` if given."""
     import bpy
 
-    from .assets import library
+    from .assets import library, scatter
     from .generators import terrain as terrain_gen
     from .generators.city.streets import ROAD_LIFT, SIDEWALK_SKIRT
 
@@ -371,6 +371,11 @@ def validate_scene(terrain_params=None, report: ValidationReport = None) -> Vali
                 if worst > 0.0:
                     report.add("street_off_ground", f"{obj.name} deviates {worst:.2f} m from the terrain",
                                (obj.location.x, obj.location.y))
+        for obj in scatter.scatter_objects("props"):
+            for asset_id, (x, y, z), _rotation, _scale in scatter.read_placements(obj):
+                expected = terrain_gen.sample_world_height(x, y, terrain_params)
+                checked += 1
+                _check_ground(report, f"{asset_id} (instanced)", x, y, z, expected, tolerance=0.3)
         report.checked["ground_contact"] = checked
 
     if bpy.data.objects.get(terrain_gen.TERRAIN_OBJECT_NAME) is not None:
@@ -445,13 +450,15 @@ def terrain_above_roads(tolerance=0.005):
 
 def _check_height(report, obj, expected, tolerance, actual=None):
     z = obj.location.z if actual is None else actual
+    _check_ground(report, obj.name, obj.location.x, obj.location.y, z, expected, tolerance)
+
+
+def _check_ground(report, name, x, y, z, expected, tolerance):
     delta = z - expected
     if delta > tolerance:
-        report.add("floating_object", f"{obj.name} floats {delta:.2f} m above the ground",
-                   (obj.location.x, obj.location.y))
+        report.add("floating_object", f"{name} floats {delta:.2f} m above the ground", (x, y))
     elif delta < -tolerance:
-        report.add("buried_object", f"{obj.name} is buried {-delta:.2f} m in the ground",
-                   (obj.location.x, obj.location.y))
+        report.add("buried_object", f"{name} is buried {-delta:.2f} m in the ground", (x, y))
 
 
 def _is_procgen_datablock(name: str) -> bool:

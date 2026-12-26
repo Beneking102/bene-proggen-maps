@@ -78,7 +78,7 @@ entry with renders. Order and scope may shift, but the themes are fixed.
   hull colliders (boxes only), a lake, more than one country road.
 - [ ] Metropole under 4 s (carried over; see OPTIMIZATION.md).
 
-## v0.15 - Polish and release (this release)
+## v0.15 - Polish and release (shipped)
 
 - [x] Landscape: field patchwork with hedgerows, woods in clumps with
   their floor under the trees, a horizon skirt instead of a cliff
@@ -95,10 +95,18 @@ entry with renders. Order and scope may shift, but the themes are fixed.
   tree instances; a Geometry Nodes scatter would make them free - see
   OPTIMIZATION.md), MSFT_lod, convex colliders, a lake.
 
+## v0.16 - Graphics (this release)
+
+- [x] Procedural instancing: one Geometry Nodes object for all trees, cars
+  and benches, instanced ground cover, detail by distance.
+- [x] PBR textures, planar reflections, emissive bloom, volumetric light,
+  color grading; four quality levels.
+- [x] Textured materials in the game glTF; texture maps and LUTs as files.
+- [ ] Not done: road markings in the glTF (they exist only in the shader),
+  a faster FBX export, Metropole under 4 s.
+
 ## Later
 
-- Props via Geometry Nodes instancing (forest, hedgerows, street trees)
-  and per-block building meshes - the two items that would halve the
-  Metropole's generate time.
+- Per-block building meshes and faster prop planning for the Metropole.
 - A lake option, more than one country road, roads between villages.
 - Interior floors for more building types; more special buildings.

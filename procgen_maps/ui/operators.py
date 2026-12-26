@@ -17,12 +17,19 @@ from ..config import presets as preset_config
 from ..config import settings as global_settings
 from ..generators import city as city_gen
 from ..generators import terrain as terrain_gen
-from ..materials import city_mat, terrain_mat, world_mat
+from ..materials import city_mat, prop_mat, terrain_mat, world_mat
 from ..utils._registry import register_classes, unregister_classes
 from ..utils.profiler import Profiler, count_scene_stats
 
 ROOT_COLLECTION_NAME = "ProcgenMaps"
 _LAMP_LIGHT_SUFFIX = "_light"
+# The lamp's head is a 0.25 m ball at 4 m: the light has to hang below it.
+# (At 3.8 m, until v0.15, it sat inside the ball and lit nothing at all.)
+_LAMP_LIGHT_HEIGHT = 3.6
+# Beyond this a lamp adds nothing visible, but without a limit EEVEE
+# renders shadows of every lamp for the whole city and runs out of memory.
+_LAMP_LIGHT_REACH = 28.0
+_EEVEE_SHADOWED_LAMPS = 40
 
 
 def _get_terrain_params(scene) -> terrain_gen.TerrainParams:
@@ -133,7 +140,7 @@ def apply_night_mode(context, enabled: bool):
     horizon glow/stars-less dusk tone comes from the same physical model)."""
     settings = context.scene.procgen_maps
     city_mat.set_night_mode(enabled, settings.window_emission_strength)
-    _update_lamp_lights(enabled, settings.street_lamp_energy)
+    apply_street_lamp_energy(context, settings.street_lamp_energy)
     apply_sun_settings(context)
 
 
@@ -145,8 +152,10 @@ def apply_sun_settings(context):
     every sun-field's live update= callback, so dragging any one of them
     always re-applies the full, currently-correct set."""
     from ..materials import atmosphere
+    from ..rendering import sun, volumetrics
 
     settings = context.scene.procgen_maps
+    haze = settings.haze_strength * volumetrics.haze_factor(settings.volumetric_strength)
     world = context.scene.world
     if settings.night_mode:
         world_mat.set_sun_position(world, sun_elevation=settings.night_sun_elevation,
@@ -154,14 +163,68 @@ def apply_sun_settings(context):
         world_mat.set_sun_energy(world, settings.sun_energy_night)
         context.scene.view_settings.exposure = settings.exposure_night
         # At night the haze is the dark sky, not a bright veil.
-        atmosphere.set_haze(settings.haze_strength * 0.5, (0.02, 0.025, 0.04, 1.0))
+        atmosphere.set_haze(haze * 0.5, (0.02, 0.025, 0.04, 1.0))
     else:
         world_mat.set_sun_position(world, sun_elevation=settings.sun_elevation,
                                     sun_rotation=settings.sun_rotation)
         world_mat.set_sun_energy(world, settings.sun_energy_day)
         context.scene.view_settings.exposure = settings.exposure_day
-        atmosphere.set_haze(settings.haze_strength, atmosphere.haze_color_for_sun(settings.sun_elevation))
+        atmosphere.set_haze(haze, atmosphere.haze_color_for_sun(settings.sun_elevation))
+    if world is not None and world.name == world_mat.WORLD_NAME:
+        sun.update(settings.sun_elevation, settings.sun_rotation, settings.sun_energy_day,
+                   enabled=not settings.night_mode)
     _apply_view_transform(context.scene)
+    _apply_post(context.scene)      # works at the displayed brightness, so it follows the exposure
+
+
+def _apply_post(scene):
+    from ..rendering import post
+
+    settings = scene.procgen_maps
+    return post.apply(scene, settings.bloom_strength, settings.bloom_threshold, settings.bloom_size,
+                      settings.grading_preset, settings.grading_strength, settings.vignette)
+
+
+_graphics_updates = {"suspended": False}
+
+
+def apply_graphics(context):
+    """Bring the scene in line with the Graphics panel: textures, wetness,
+    scatter objects, reflections, fog, bloom and grading. Cheap enough to
+    run on every slider move; only a texture size change takes seconds."""
+    if _graphics_updates["suspended"]:
+        return
+    from ..assets import scatter
+    from ..materials import pbr, wetness
+    from ..rendering import reflections, volumetrics
+
+    settings = context.scene.procgen_maps
+    pbr.set_resolution(int(settings.pbr_resolution))
+    pbr.set_strength(settings.pbr_strength)
+    wetness.set_wetness(settings.wetness)
+    scatter.retune(settings.ground_cover, settings.cover_density, settings.cover_distance, settings.lod_distance)
+    eevee = getattr(context.scene, "eevee", None)
+    if hasattr(eevee, "shadow_pool_size"):
+        eevee.shadow_pool_size = '1024'     # MB; the default 512 is too little for a lit city
+    _limit_lamp_shadows(context.scene)
+    if bpy.data.collections.get(ROOT_COLLECTION_NAME) is not None:
+        reflections.update(context.scene, settings.planar_reflections, settings.wetness)
+        volumetrics.update(context.scene, settings.volumetric_strength)
+    apply_sun_settings(context)
+
+
+def apply_graphics_level(context, key: str):
+    """Write a quality level into the settings, then apply it once."""
+    from ..config.graphics import GRAPHICS_LEVELS
+
+    settings = context.scene.procgen_maps
+    _graphics_updates["suspended"] = True
+    try:
+        for name, value in GRAPHICS_LEVELS[key].items():
+            setattr(settings, name, value)
+    finally:
+        _graphics_updates["suspended"] = False
+    apply_graphics(context)
 
 
 def _apply_view_transform(scene):
@@ -208,6 +271,7 @@ def apply_street_lamp_energy(context, energy: float):
     """Retune every street lamp light's power."""
     settings = context.scene.procgen_maps
     _update_lamp_lights(settings.night_mode, energy)
+    prop_mat.set_lamp_glow(energy * prop_mat.LAMP_GLOW_PER_WATT if settings.night_mode else 0.0)
 
 
 def _first_owner_collections():
@@ -240,9 +304,14 @@ def _update_lamp_lights(enabled: bool, energy: float = 400.0):
                 if owner_collections is None:
                     owner_collections = _first_owner_collections()
                 light_data = bpy.data.lights.new(light_name, type='POINT')
-                light_data.color = (1.0, 0.85, 0.5)
+                light_data.color = prop_mat.LAMP_GLOW_COLOR[:3]
+                light_data.shadow_soft_size = 0.12
+                light_data.use_custom_distance = True
+                light_data.cutoff_distance = _LAMP_LIGHT_REACH
+                if hasattr(light_data, "shadow_maximum_resolution"):
+                    light_data.shadow_maximum_resolution = 0.05    # meters per shadow texel
                 light_obj = bpy.data.objects.new(light_name, light_data)
-                light_obj.location = (obj.location.x, obj.location.y, obj.location.z + 3.8)
+                light_obj.location = (obj.location.x, obj.location.y, obj.location.z + _LAMP_LIGHT_HEIGHT)
                 target_collection = owner_collections.get(obj.name, bpy.context.scene.collection)
                 target_collection.objects.link(light_obj)
             light_obj.data.energy = energy
@@ -254,6 +323,23 @@ def _update_lamp_lights(enabled: bool, energy: float = 400.0):
             light_obj.data.energy = energy
             light_obj.hide_viewport = True
             light_obj.hide_render = True
+
+
+def _limit_lamp_shadows(scene):
+    """EEVEE keeps the shadows of all lights in one buffer that a city full
+    of street lamps overflows (lights then go missing at random): only the
+    lamps nearest to the camera cast shadows there. Cycles has no limit."""
+    lamps = [obj for obj in bpy.data.objects
+             if obj.type == 'LIGHT' and obj.name.startswith("street_lamp") and obj.name.endswith(_LAMP_LIGHT_SUFFIX)]
+    if scene.camera is not None and scene.render.engine != 'CYCLES':
+        eye = scene.camera.matrix_world.translation
+        lamps.sort(key=lambda lamp: (lamp.location - eye).length_squared)
+        shadowed = _EEVEE_SHADOWED_LAMPS
+    else:
+        shadowed = len(lamps)
+    for index, lamp in enumerate(lamps):
+        if lamp.data.use_shadow != (index < shadowed):
+            lamp.data.use_shadow = index < shadowed
 
 
 def _resolve_export_path(context, filename):
@@ -294,6 +380,8 @@ def _switch_viewport_to_material_preview(context):
                 if space.type == 'VIEW_3D':
                     space.shading.type = 'MATERIAL'
                     space.shading.use_scene_world = True
+                    if hasattr(space.shading, "use_compositor"):
+                        space.shading.use_compositor = 'ALWAYS'   # bloom and grading in the viewport
 
 
 def _enable_high_quality_rendering(context):
@@ -407,20 +495,28 @@ class PROCGEN_OT_generate_city(bpy.types.Operator):
         try:
             with profiler.stage("city"):
                 city_mat.get_or_create_city_material()
+                options = city_gen.SceneOptions(
+                    instancing=settings.instancing, lod_distance=settings.lod_distance,
+                    # Always scattered (hidden if off), so the toggle works without a regenerate.
+                    ground_cover=settings.instancing, cover_density=settings.cover_density,
+                    cover_distance=settings.cover_distance)
                 result = city_gen.generate_city(preset, terrain_params=terrain_params, seed=settings.seed,
-                                                 parent_collection=_root_collection(), progress=progress)
+                                                 parent_collection=_root_collection(), progress=progress,
+                                                 options=options)
                 _assign_city_material(result["building_objects"])
         finally:
             progress.end()
 
         all_objects = (result["street_objects"] + result["building_objects"]
                        + result["building_extra_objects"] + result["prop_objects"] + result["sign_objects"]
-                       + result["parking_objects"])
+                       + result["parking_objects"] + result["cover_objects"])
+        apply_night_mode(context, settings.night_mode)   # new lamps need their lights
+        apply_graphics(context)
         _write_stats(context.scene, profiler, all_objects)
         _switch_viewport_to_material_preview(context)
         _enable_high_quality_rendering(context)
         _say(self, context, f"City generated: {len(result['building_objects'])} buildings, "
-                            f"{len(result['prop_objects'])} props, {len(result['sign_placements'])} signs "
+                            f"{len(result['prop_placements'])} props, {len(result['sign_placements'])} signs "
                             f"({profiler.total_time():.1f} s)")
         return {'FINISHED'}
 
@@ -588,7 +684,7 @@ class PROCGEN_OT_export_gltf(bpy.types.Operator):
         filepath = _resolve_export_path(context, "procgen_maps.glb")
         options = game_export.GameExportOptions(
             collision=settings.export_collision, naming=settings.export_naming,
-            lods=settings.export_lods, walkable=settings.export_walkable)
+            lods=settings.export_lods, walkable=settings.export_walkable, materials=settings.export_materials)
         summary = game_export.export_game_gltf(filepath, options)
         _say(self, context, f"Exported glTF to {filepath} ({summary['collision']} colliders, "
                             f"{summary['lods']} LOD groups, {summary['walkable']} walkable meshes)")
@@ -671,6 +767,39 @@ class PROCGEN_OT_export_json(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class PROCGEN_OT_export_graphics(bpy.types.Operator):
+    bl_idname = "procgen_maps.export_graphics"
+    bl_label = "Export Textures & LUTs"
+    bl_description = ("Write every generated PBR texture set as PNG maps and every color grading look as .cube and "
+                      "Unity LUT strip, ready for a game engine")
+    bl_options = {'REGISTER'}
+
+    @_safe_execute("Export Textures & LUTs")
+    def execute(self, context):
+        from ..exporters import graphics_export
+
+        directory = _resolve_export_path(context, "procgen_maps_graphics")
+        written = graphics_export.export_graphics(directory, int(context.scene.procgen_maps.pbr_resolution))
+        _say(self, context, f"Exported {len(written)} texture and LUT files to {directory}")
+        return {'FINISHED'}
+
+
+class PROCGEN_OT_update_reflections(bpy.types.Operator):
+    bl_idname = "procgen_maps.update_reflections"
+    bl_label = "Update Reflections"
+    bl_description = "Move the mirror probes to where the scene camera is looking now"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @_safe_execute("Update Reflections")
+    def execute(self, context):
+        from ..rendering import reflections
+
+        settings = context.scene.procgen_maps
+        count = reflections.update(context.scene, settings.planar_reflections, settings.wetness)
+        _say(self, context, f"{count} planar reflection probe(s) placed")
+        return {'FINISHED'}
+
+
 class PROCGEN_OT_render_showcase(bpy.types.Operator):
     bl_idname = "procgen_maps.render_showcase"
     bl_label = "Render Showcase Image"
@@ -693,13 +822,15 @@ class PROCGEN_OT_render_showcase(bpy.types.Operator):
 
         showcase.build_showcase_camera(plan)
         sun_elevation = settings.night_sun_elevation if settings.night_mode else settings.sun_elevation
-        showcase.ensure_showcase_sun(night_mode=settings.night_mode,
+        showcase.ensure_showcase_sun(night_mode=settings.night_mode, energy_day=0.0,   # daylight is rendering/sun.py's
                                       sun_elevation=sun_elevation, sun_rotation=settings.sun_rotation)
         context.scene.camera = bpy.data.objects.get(showcase.CAMERA_NAME)
 
         filepath = _resolve_export_path(context, "procgen_maps_showcase.png")
+        context.scene.render.engine = 'CYCLES'
+        apply_graphics(context)     # probes, cover and post follow the new camera
         showcase.render_showcase(filepath, resolution=(settings.showcase_width, settings.showcase_height),
-                                 samples=settings.showcase_samples)
+                                 samples=settings.showcase_samples, device=settings.showcase_device)
 
         _say(self, context, f"Showcase render saved to {filepath}")
         return {'FINISHED'}
@@ -732,10 +863,12 @@ class PROCGEN_OT_render_interior(bpy.types.Operator):
         plan = showcase.build_interior_framing(target)
         showcase.build_showcase_camera(plan)
         sun_elevation = settings.night_sun_elevation if settings.night_mode else settings.sun_elevation
-        showcase.ensure_showcase_sun(night_mode=settings.night_mode,
+        showcase.ensure_showcase_sun(night_mode=settings.night_mode, energy_day=0.0,   # daylight is rendering/sun.py's
                                       sun_elevation=sun_elevation, sun_rotation=settings.sun_rotation)
         context.scene.camera = bpy.data.objects.get(showcase.CAMERA_NAME)
 
+        context.scene.render.engine = 'CYCLES'
+        apply_graphics(context)
         filepath = _resolve_export_path(context, "procgen_maps_interior.png")
         # A close-up of one building doesn't need the 4K showcase size - cap
         # at 1080p, but honor smaller settings (quick previews, the headless
@@ -743,7 +876,7 @@ class PROCGEN_OT_render_interior(bpy.types.Operator):
         showcase.render_interior_view(
             filepath,
             resolution=(min(settings.showcase_width, 1920), min(settings.showcase_height, 1080)),
-            samples=settings.showcase_samples)
+            samples=settings.showcase_samples, device=settings.showcase_device)
 
         _say(self, context, f"Interior view of {target.name} saved to {filepath}")
         return {'FINISHED'}
@@ -795,6 +928,8 @@ classes = (
     PROCGEN_OT_export_usdz,
     PROCGEN_OT_export_svg,
     PROCGEN_OT_export_json,
+    PROCGEN_OT_export_graphics,
+    PROCGEN_OT_update_reflections,
     PROCGEN_OT_render_showcase,
     PROCGEN_OT_render_interior,
     PROCGEN_OT_validate_map,

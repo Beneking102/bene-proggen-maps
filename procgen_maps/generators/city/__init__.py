@@ -7,6 +7,7 @@ contract used by procgen_maps/generators/__init__.py.
 from dataclasses import dataclass
 
 from . import buildings, countryside, layout, parking, parks, props, signage, special_buildings, streets, water, zones  # noqa: F401
+from ...materials import pbr
 
 CITY_ROOT_COLLECTION_NAME = "ProcgenMaps_City"
 
@@ -96,7 +97,18 @@ def plan_city(preset, terrain_params=None, seed=None) -> CityPlan:
                     prop_placements, sign_placements, parking_lot_specs, park_specs, village_plans)
 
 
-def generate_city(preset, terrain_params=None, seed=None, parent_collection=None, progress=None):
+@dataclass(frozen=True)
+class SceneOptions:
+    """How the planned city is put into the scene (never what is planned)."""
+    instancing: bool = False
+    lod_distance: float = 140.0
+    ground_cover: bool = False
+    cover_density: float = 1.0
+    cover_distance: float = 80.0
+
+
+def generate_city(preset, terrain_params=None, seed=None, parent_collection=None, progress=None,
+                  options: SceneOptions = SceneOptions()):
     """Run the full layout -> zones -> streets -> buildings -> props pipeline
     and build all resulting meshes into a fresh 'ProcgenMaps_City' collection
     hierarchy, nested under `parent_collection` (defaults to the scene's root
@@ -135,6 +147,8 @@ def generate_city(preset, terrain_params=None, seed=None, parent_collection=None
     parking_coll = _get_or_create_collection(f"{CITY_ROOT_COLLECTION_NAME}_Parking", root)
     water_coll = _get_or_create_collection(f"{CITY_ROOT_COLLECTION_NAME}_Water", root)
 
+    report(0.1, "textures")
+    pbr.prepare(pbr.CITY_SETS)
     report(0.15, "streets")
     street_objects = streets.build_street_meshes(street_graph, preset, terrain_params, collection=streets_coll)
     water_objects = water.build_water_mesh(city_layout.river, terrain_params, collection=water_coll)
@@ -147,7 +161,10 @@ def generate_city(preset, terrain_params=None, seed=None, parent_collection=None
     special_objects, special_extra_objects = special_buildings.build_special_building_meshes(
         special_plans, terrain_params, collection=buildings_coll)
     report(0.8, "props")
-    prop_objects = props.build_props(prop_placements, collection=props_coll)
+    prop_objects = props.build_props(prop_placements, collection=props_coll, instancing=options.instancing,
+                                     lod_distance=options.lod_distance)
+    cover_objects = _build_ground_cover(plan, preset, terrain_params, options, props_coll,
+                                        preset.seed if seed is None else seed)
     report(0.9, "signage")
     sign_objects = signage.build_signage_meshes(sign_placements, collection=signage_coll)
     parking_objects = []
@@ -174,6 +191,7 @@ def generate_city(preset, terrain_params=None, seed=None, parent_collection=None
         "building_objects": building_objects + special_objects,
         "building_extra_objects": building_extra_objects + special_extra_objects,
         "prop_objects": prop_objects,
+        "cover_objects": cover_objects,
         "sign_objects": sign_objects,
         "parking_objects": parking_objects,
         "water_objects": water_objects,
@@ -181,6 +199,34 @@ def generate_city(preset, terrain_params=None, seed=None, parent_collection=None
         "park_specs": plan.park_specs,
         "river": city_layout.river,
     }
+
+
+def _build_ground_cover(plan, preset, terrain_params, options, collection, seed):
+    """Mark where cover may grow on the terrain, then scatter it."""
+    import bpy
+
+    from .. import terrain as terrain_gen
+    from ...assets import scatter
+
+    terrain_obj = bpy.data.objects.get(terrain_gen.TERRAIN_OBJECT_NAME)
+    if not options.ground_cover or terrain_params is None or terrain_obj is None:
+        return []
+    if len(terrain_obj.data.vertices) != terrain_params.resolution ** 2:
+        return []   # a terrain from another preset: its grid does not match this plan
+    river = plan.layout.river
+    segments = list(streets.road_corridors(plan.street_graph, preset))
+    if river is not None:
+        segments += river.corridors(river.bank_margin * 0.45)
+    rects = [(min(p[0] for p in b.footprint), min(p[1] for p in b.footprint),
+              max(p[0] for p in b.footprint), max(p[1] for p in b.footprint)) for b in plan.all_building_plans]
+    rects += [(s.cx - s.half_width, s.cy - s.half_depth, s.cx + s.half_width, s.cy + s.half_depth)
+              for s in plan.parking_lot_specs]
+    for spec in plan.park_specs or ():
+        rects += [spec.rect] if spec.kind == "plaza" else list(spec.paths)
+    terrain_gen.write_ground_cover_attributes(terrain_obj, terrain_params, segments,
+                                              streets.node_corridor_discs(plan.street_graph, preset), rects)
+    return scatter.build_ground_cover(terrain_obj, collection=collection, density=options.cover_density,
+                                      distance=options.cover_distance, seed=seed)
 
 
 def _flatten_terrain_under_buildings(terrain_params, plans, street_graph=None, preset=None, river=None,
@@ -249,21 +295,14 @@ def clear_city():
 def _remove_collection_recursive(collection):
     import bpy
 
-    for child in list(collection.children):
-        _remove_collection_recursive(child)
-    for obj in list(collection.objects):
-        data = obj.data
-        obj_type = obj.type
-        bpy.data.objects.remove(obj, do_unlink=True)
-        if data is None or data.users > 0:
-            continue
-        if obj_type == 'MESH':
-            bpy.data.meshes.remove(data)
-        elif obj_type == 'LIGHT':
-            bpy.data.lights.remove(data)
-        elif obj_type == 'FONT':
-            bpy.data.curves.remove(data)
-    bpy.data.collections.remove(collection)
+    collections = [collection, *collection.children_recursive]
+    objects = list({obj for part in collections for obj in part.objects})
+    data_blocks = {obj.data for obj in objects if obj.type in {'MESH', 'LIGHT', 'FONT'}}
+    # One batch: every single remove() walks the whole file for references,
+    # which made replacing a Metropole take minutes.
+    bpy.data.batch_remove(objects)
+    bpy.data.batch_remove([data for data in data_blocks if data.users == 0])
+    bpy.data.batch_remove(collections)
 
 
 def _get_or_create_collection(name, parent):

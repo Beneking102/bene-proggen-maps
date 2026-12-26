@@ -288,11 +288,19 @@ def plan_forest_ring(city_radius: float, rng: random.Random, seed: int = 0) -> L
     return candidates
 
 
-def build_props(placements: List[PropPlacement], collection=None):
-    """Spawn every planned prop via assets.factory.spawn. Returns the created Empty objects."""
-    from ...assets import factory
+def build_props(placements: List[PropPlacement], collection=None, instancing=False, lod_distance=None):
+    """Build every planned prop and return the created objects: one Empty
+    each via assets.factory.spawn or, with `instancing`, a single
+    Geometry Nodes object for all trees, cars and benches (assets/scatter.py)."""
+    from ...assets import factory, scatter
 
     created = []
+    if instancing:
+        instanced, placements = scatter.split_placements(placements)
+        options = {} if lod_distance is None else {"lod_distance": lod_distance}
+        created.extend(scatter.build_prop_scatter(instanced, collection=collection, **options))
+    else:
+        scatter.purge_unused()
     for placement in placements:
         empty = factory.spawn(placement.asset_id, placement.location, rotation_z=placement.rotation_z,
                                scale=placement.scale, collection=collection)

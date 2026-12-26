@@ -101,6 +101,52 @@ class PROCGEN_PT_lighting_panel(_ProcgenPanel, bpy.types.Panel):
         col.prop(settings, "street_lamp_energy")
 
 
+class PROCGEN_PT_graphics_panel(_ProcgenPanel, bpy.types.Panel):
+    bl_label = "Graphics"
+    bl_idname = "PROCGEN_PT_graphics_panel"
+    bl_parent_id = "PROCGEN_PT_main_panel"
+
+    def draw(self, context):
+        layout = self.layout
+        settings = context.scene.procgen_maps
+        layout.prop(settings, "graphics_level")
+
+        col = layout.column(align=True)
+        col.label(text="Instancing")
+        row = col.row(align=True)
+        row.prop(settings, "instancing", toggle=True)
+        row.prop(settings, "ground_cover", toggle=True)
+        col.prop(settings, "lod_distance")
+        cover = col.row(align=True)
+        cover.enabled = settings.ground_cover
+        cover.prop(settings, "cover_density", text="Cover Density")
+        cover.prop(settings, "cover_distance")
+
+        col = layout.column(align=True)
+        col.label(text="Surfaces")
+        col.prop(settings, "pbr_strength", slider=True)
+        col.row(align=True).prop(settings, "pbr_resolution", expand=True)
+        col.prop(settings, "wetness", slider=True)
+        row = col.row(align=True)
+        row.prop(settings, "planar_reflections", toggle=True)
+        row.operator("procgen_maps.update_reflections", text="", icon='FILE_REFRESH')
+
+        col = layout.column(align=True)
+        col.label(text="Light")
+        col.prop(settings, "volumetric_strength", slider=True)
+        col.prop(settings, "bloom_strength", slider=True)
+        row = col.row(align=True)
+        row.enabled = settings.bloom_strength > 0.0
+        row.prop(settings, "bloom_threshold")
+        row.prop(settings, "bloom_size")
+
+        col = layout.column(align=True)
+        col.label(text="Color Grading")
+        col.prop(settings, "grading_preset", text="")
+        col.prop(settings, "grading_strength", slider=True)
+        col.prop(settings, "vignette", slider=True)
+
+
 class PROCGEN_PT_user_presets_panel(_ProcgenPanel, bpy.types.Panel):
     bl_label = "Custom Presets"
     bl_idname = "PROCGEN_PT_user_presets_panel"
@@ -135,6 +181,7 @@ class PROCGEN_PT_showcase_panel(_ProcgenPanel, bpy.types.Panel):
         row.prop(settings, "showcase_width")
         row.prop(settings, "showcase_height")
         layout.prop(settings, "showcase_samples")
+        layout.row(align=True).prop(settings, "showcase_device", expand=True)
         layout.operator("procgen_maps.render_showcase", icon='RENDER_STILL')
         layout.separator()
         layout.operator("procgen_maps.render_interior", icon='CAMERA_DATA')
@@ -158,12 +205,14 @@ class PROCGEN_PT_export_panel(_ProcgenPanel, bpy.types.Panel):
         row.prop(settings, "export_collision", toggle=True)
         row.prop(settings, "export_lods", toggle=True)
         box.prop(settings, "export_walkable", toggle=True)
+        box.prop(settings, "export_materials", toggle=True)
         col = layout.column(align=True)
         col.operator("procgen_maps.export_gltf", icon='EXPORT')
         col.operator("procgen_maps.export_fbx")
         col.operator("procgen_maps.export_usdz")
         col.operator("procgen_maps.export_svg")
         col.operator("procgen_maps.export_json")
+        layout.operator("procgen_maps.export_graphics", icon='TEXTURE')
 
 
 class PROCGEN_PT_validate_panel(_ProcgenPanel, bpy.types.Panel):
@@ -187,6 +236,7 @@ class PROCGEN_PT_validate_panel(_ProcgenPanel, bpy.types.Panel):
 
 
 classes = (PROCGEN_PT_main_panel, PROCGEN_PT_generate_panel, PROCGEN_PT_lighting_panel,
+           PROCGEN_PT_graphics_panel,
            PROCGEN_PT_user_presets_panel, PROCGEN_PT_showcase_panel, PROCGEN_PT_export_panel,
            PROCGEN_PT_validate_panel)
 

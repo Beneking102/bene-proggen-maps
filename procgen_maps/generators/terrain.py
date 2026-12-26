@@ -366,6 +366,35 @@ def write_landscape_attributes(terrain_obj, params: TerrainParams, city_radius: 
     mesh.update()
 
 
+def write_ground_cover_attributes(terrain_obj, params: TerrainParams, segments=(), discs=(), rects=()):
+    """Store where assets/scatter.py may grow grass: `procgen_maps_cover`
+    (density 0..1, from the landscape attributes) and
+    `procgen_maps_clearance` (meters to the nearest road, wall or paving,
+    see landscape.obstacle_clearance)."""
+    import numpy as np
+
+    from . import landscape
+
+    mesh = terrain_obj.data
+    count = len(mesh.vertices)
+
+    def read(name):
+        values = np.zeros(count, dtype=np.float32)
+        if name in mesh.attributes:
+            mesh.attributes[name].data.foreach_get("value", values)
+        return values
+
+    field, tone, _hedge, forest = (read(name) for name in LANDSCAPE_ATTRIBUTES)
+    half = params.world_size / 2.0
+    axis = np.linspace(-half, half, params.resolution)
+    clearance = landscape.obstacle_clearance(axis, segments, discs, rects)
+    for name, values in (("procgen_maps_cover", landscape.cover_density(field, tone, forest)),
+                         ("procgen_maps_clearance", clearance.ravel())):
+        attribute = mesh.attributes.get(name) or mesh.attributes.new(name, 'FLOAT', 'POINT')
+        attribute.data.foreach_set("value", np.ascontiguousarray(values, dtype=np.float32))
+    mesh.update()
+
+
 def horizon_geometry(edge_loop, skirt_width=HORIZON_SKIRT_WIDTH, drop=HORIZON_SKIRT_DROP, reach=HORIZON_REACH):
     """(verts, faces) of the horizon skirt: `edge_loop` is the terrain's
     boundary as an ordered list of (x, y, z) going around the square;

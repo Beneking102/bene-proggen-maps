@@ -167,8 +167,47 @@ def get_or_create_city_material():
     links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
 
     _add_weathering(mat, bsdf, grain_mix.outputs[2], grain_noise.outputs["Fac"])
+    _add_facade_textures(mat, bsdf, attribute.outputs["Fac"])
     atmosphere.apply_haze(mat)
     return mat
+
+
+# Which wall each facade type is built of; everything else is rendered plaster.
+# Indices into _FACADE_COLORS.
+BRICK_FACADES = (2, 5, 9, 15, 16)              # brick_commercial, townhouse, factory_hall, fire_station, school
+CONCRETE_FACADES = (0, 1, 8, 10, 12, 13)       # glass_tower, office_block, warehouse, industrial_tower, supermarket, police
+
+
+def _add_facade_textures(mat, bsdf, index_socket):
+    """Brick, concrete or plaster over the facade color, picked per building
+    by facade type; courses lie level whichever way a wall faces."""
+    from . import pbr
+    from .node_builder import NodeBuilder
+
+    tree = mat.node_tree
+    nb = NodeBuilder(tree)
+    color = bsdf.inputs["Base Color"].links[0].from_socket
+    roughness = bsdf.inputs["Roughness"].links[0].from_socket
+    normal = bsdf.inputs["Normal"].links[0].from_socket
+    place = pbr.slope_coordinates(tree)
+
+    def is_one_of(indices):
+        total = 0.0
+        for index in indices:
+            total = nb.math('ADD', total, nb.band(index_socket, float(index), 0.5))
+        return total
+
+    def lerp(a, b, factor):
+        return nb.math('ADD', nb.math('MULTIPLY', a, nb.math('SUBTRACT', 1.0, factor)), nb.math('MULTIPLY', b, factor))
+
+    result = pbr.layer(tree, "plaster", color, roughness, place)
+    for set_name, facades in (("concrete", CONCRETE_FACADES), ("brick", BRICK_FACADES)):
+        mask = is_one_of(facades)
+        other = pbr.layer(tree, set_name, color, roughness, place)
+        result = (nb.mix_color(mask, result[0], other[0]), lerp(result[1], other[1], mask), lerp(result[2], other[2], mask))
+    tree.links.new(result[0], bsdf.inputs["Base Color"])
+    tree.links.new(result[1], bsdf.inputs["Roughness"])
+    tree.links.new(pbr.bump(tree, result[2], normal, 0.8), bsdf.inputs["Normal"])
 
 
 def _add_weathering(mat, bsdf, color_socket, grain_socket):
@@ -315,6 +354,9 @@ def get_or_create_roof_material():
     ramp.location = (-300, 200)
     ramp.color_ramp.interpolation = 'CONSTANT'
     elements = ramp.color_ramp.elements
+    # A new ramp comes with a white stop at 1.0, exactly where the last roof
+    # color goes: until v0.15 it won, and every brown roof was white.
+    elements.remove(elements[1])
     elements[0].position = 0.0
     elements[0].color = _ROOF_COLORS[0]
     for index, color in enumerate(_ROOF_COLORS[1:], start=1):
@@ -361,7 +403,22 @@ def get_or_create_roof_material():
     bump.inputs["Strength"].default_value = 0.3
     bump.inputs["Distance"].default_value = 0.05
     links.new(grain.outputs["Fac"], bump.inputs["Height"])
-    links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+
+    # Clay tiles on pitched roofs (index 1-3), gravel on flat ones (0).
+    from . import pbr
+    from .node_builder import NodeBuilder
+
+    nb = NodeBuilder(mat.node_tree)
+    pitched = nb.math('GREATER_THAN', attribute.outputs["Fac"], 0.5)
+    tiles = pbr.layer(mat.node_tree, "roof_tiles", mix.outputs[2], roughness.outputs["Result"],
+                      pbr.slope_coordinates(mat.node_tree))
+    gravel = pbr.layer(mat.node_tree, "gravel", mix.outputs[2], roughness.outputs["Result"], pbr.position(mat.node_tree))
+    links.new(nb.mix_color(pitched, gravel[0], tiles[0]), bsdf.inputs["Base Color"])
+    flat = nb.math('SUBTRACT', 1.0, pitched)
+    rough, height = (nb.math('ADD', nb.math('MULTIPLY', gravel[i], flat), nb.math('MULTIPLY', tiles[i], pitched))
+                     for i in (1, 2))
+    links.new(rough, bsdf.inputs["Roughness"])
+    links.new(pbr.bump(mat.node_tree, height, bump.outputs["Normal"], 0.8), bsdf.inputs["Normal"])
 
     atmosphere.apply_haze(mat)
     return mat
@@ -575,6 +632,7 @@ def get_or_create_awning_material():
 
 def _configure_facade_ramp(color_ramp):
     elements = color_ramp.color_ramp.elements
+    elements.remove(elements[1])      # the default white stop at 1.0 would hide the last color (schools)
     elements[0].position = 0.0
     elements[0].color = _FACADE_COLORS[0]
     count = len(_FACADE_COLORS)

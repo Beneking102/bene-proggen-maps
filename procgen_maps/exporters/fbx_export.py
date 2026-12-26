@@ -12,5 +12,9 @@ def export_fbx(filepath: str) -> None:
     """Export the whole scene to `filepath` with Blender's FBX exporter."""
     import bpy
 
-    bpy.ops.export_scene.fbx(filepath=filepath, use_selection=False,
-                              apply_unit_scale=True, apply_scale_options='FBX_SCALE_ALL')
+    from ..assets import scatter
+    from ..rendering import stage
+
+    with stage.hidden(), scatter.expanded():
+        bpy.ops.export_scene.fbx(filepath=filepath, use_selection=False,
+                                 apply_unit_scale=True, apply_scale_options='FBX_SCALE_ALL')

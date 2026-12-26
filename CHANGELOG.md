@@ -3,6 +3,46 @@
 All notable changes to Procgen Maps. The visual history with renders per
 version is in `PROGRESSION.md`; the plans in `ROADMAP.md`.
 
+## v0.16.0 - Graphics (2026-12-26)
+
+**Six graphics features**, all in the new **Graphics** panel with four
+quality levels (Performance, Balanced, Cinematic, Rain):
+
+- **Procedural instancing.** All trees, cars and benches are one Geometry
+  Nodes object with distance-based detail, plus instanced ground cover
+  (grass, ferns, flowers) that keeps clear of roads, houses and water.
+  New leaf, conifer and grass meshes.
+- **PBR textures.** Tileable texture sets (color, normal, roughness,
+  height, ambient occlusion) computed with numpy at 512 to 2048 px - still
+  no image files in the add-on.
+- **Planar reflections** for the river and wet roads in EEVEE; Cycles
+  traces them anyway. A wetness slider adds puddles.
+- **Emissive bloom**, **color grading** (seven looks, vignette) in the
+  compositor, for Blender 4.x and 5.x.
+- **Volumetric light**: a height fog that the lamps and the sun light up.
+
+**Exports.** The game glTF carries real textured materials instead of flat
+gray. A new export writes the texture maps and the looks as LUTs (`.cube`
+and strip PNG) for Unity, Godot or Unreal.
+
+**Fixed.** Street lamps lit nothing at night (the light sat inside the lamp
+head). Lamp posts glowed and tree trunks were half green (faces got the
+wrong material). Bridge decks covered the road. Brown roofs and schools were
+always white (the color ramp's default stop hid the last color). EEVEE had
+no direct sunlight. Clearing a Metropole before a regenerate took about two
+minutes. Day exposures are lower: sunlit grays no longer burn out to white.
+
+**Changed.** Defaults: day exposure -3.9 EV (was -2.7), lamps 350 W (was
+1200 W, but they were not visible). Presets saved with v0.15 keep their own
+values. The first generate computes the textures and takes longer for small
+maps (numbers in `OPTIMIZATION.md`).
+
+**Tests.** 324 unit tests (was 257). The smoke test can run in parts:
+`-- --parts=core,graphics,gltf,exports,fbx,render`.
+
+**Known limits.** Road markings exist only in the shader and are missing in
+the glTF. FBX is still slow. Blender 4.x is covered by CI only.
+
 ## v0.15.0 - Polish and release (2026-11-24)
 
 **Landscape.** The countryside outside the city is a patchwork instead of

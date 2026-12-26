@@ -14,6 +14,9 @@ def export_usdz(filepath: str) -> None:
     """Export the scene to `filepath` with Blender's USD exporter (best effort: .usdz needs a USD build)."""
     import bpy
 
+    from ..assets import scatter
+    from ..rendering import stage
+
     if not filepath.endswith(".usdz"):
         raise ValueError("filepath must end with .usdz")
 
@@ -27,4 +30,5 @@ def export_usdz(filepath: str) -> None:
         kwargs["export_textures"] = True
     elif "export_textures_mode" in declared:
         kwargs["export_textures_mode"] = 'NEW'
-    bpy.ops.wm.usd_export(**kwargs)
+    with stage.hidden(), scatter.expanded():
+        bpy.ops.wm.usd_export(**kwargs)

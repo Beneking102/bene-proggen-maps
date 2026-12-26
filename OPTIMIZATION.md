@@ -1,5 +1,33 @@
 # Optimization
 
+## v0.16.0 profile (headless Blender 5.2, seed 7, Generate All)
+
+| Preset | v0.15 first / again | v0.16 first / again | objects |
+|---|---|---|---|
+| Metropole | 17.7 s / 130 s | 19.9 s / **13.7 s** | 13,418 -> 3,736 |
+| Kleinstadt | 4.3 s / not measured | 10.1 s / 4.3 s | 7,230 -> 3,057 |
+
+Single runs on one machine; repeats differed by up to 3 s for the
+Metropole. "Again" is a second Generate All in the same session.
+
+- **First generate:** the PBR textures are computed once per session and
+  resolution, in threads (`materials/pbr.py`'s `prepare`). That is most of
+  the extra time for a small map.
+- **Again:** clearing the old map used to remove objects one by one. It is
+  one `bpy.data.batch_remove` now.
+- **Instancing:** trees, cars and benches are vertices of one mesh, and a
+  Geometry Nodes modifier places the meshes and picks high or low detail by
+  camera distance (`assets/scatter.py`). It replaces `update_lod` for them;
+  lamps and signs are still Empties.
+- **`setback.road_clearance`** skips roads by bounding box first. A test
+  pins that the results equal the full search.
+- **EEVEE shadows:** only the 40 lamps nearest to the camera cast shadows,
+  otherwise the shadow buffer overflows.
+
+What is left for the Metropole: prop planning (about 5 s) and the textures
+(only the first time). The FBX export takes minutes, because the exporter
+writes every instance as its own object.
+
 ## v0.15.0 note: the countryside costs tree instances
 
 v0.15 is a visuals/polish release and adds no new speed-ups; it does

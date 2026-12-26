@@ -35,17 +35,38 @@ def get_or_create_sky_world(sun_elevation=0.6, sun_rotation=2.4, sun_energy=1.0)
     background.inputs["Strength"].default_value = sun_energy
     links.new(background.outputs["Background"], output.inputs["Surface"])
 
-    sky = nodes.new("ShaderNodeTexSky")
-    sky.location = (-600, 0)
-    _set_physical_sky_model(sky)
-    sky.sun_elevation = sun_elevation
-    sky.sun_rotation = sun_rotation
-    if hasattr(sky, "ground_albedo"):
-        # Below the horizon the physical sky is black; a grassy albedo
-        # gives it the faint bounce glow a real landscape horizon has.
-        sky.ground_albedo = 0.3
+    # The sun itself is a light (rendering/sun.py), so the sky that lights
+    # the scene has no sun disc; only the camera still sees one.
+    skies = []
+    for with_disc in (False, True):
+        sky = nodes.new("ShaderNodeTexSky")
+        sky.location = (-900, 250 if with_disc else 0)
+        _set_physical_sky_model(sky)
+        sky.sun_elevation = sun_elevation
+        sky.sun_rotation = sun_rotation
+        sky.sun_disc = with_disc
+        if hasattr(sky, "ground_albedo"):
+            # Below the horizon the physical sky is black; a grassy albedo
+            # gives it the faint bounce glow a real landscape horizon has.
+            sky.ground_albedo = 0.3
+        # Extra dust/aerosol gives a paler, hazier sky dome than the deep
+        # ultramarine the physical model produces at the exposure the addon
+        # uses. dust_density is Blender 4.x's Nishita name,
+        # aerosol_density the 5.x multiple-scattering model's.
+        if hasattr(sky, "air_density"):
+            sky.air_density = 1.0
+        for prop_name in ("dust_density", "aerosol_density"):
+            if hasattr(sky, prop_name):
+                setattr(sky, prop_name, 2.5)
+        skies.append(sky)
+    seen = nodes.new("ShaderNodeMix")
+    seen.location = (-600, 0)
+    seen.data_type = 'RGBA'
+    links.new(nodes.new("ShaderNodeLightPath").outputs["Is Camera Ray"], seen.inputs[0])
+    links.new(skies[0].outputs["Color"], seen.inputs[6])
+    links.new(skies[1].outputs["Color"], seen.inputs[7])
 
-    # Zenith lift: at the -2.7 EV the daytime presets need, the physical
+    # Zenith lift: at the exposures the daytime presets need, the physical
     # sky's zenith is ~10x darker than its horizon and renders near-black.
     # Adding a small constant (before the Background strength, so night
     # mode's 0.05 strength scales it down too) keeps it a deep blue and
@@ -56,7 +77,7 @@ def get_or_create_sky_world(sun_elevation=0.6, sun_rotation=2.4, sun_energy=1.0)
     lift.blend_type = 'ADD'
     lift.inputs[0].default_value = 1.0
     lift.inputs[7].default_value = (0.35, 0.5, 0.8, 1.0)
-    links.new(sky.outputs["Color"], lift.inputs[6])
+    links.new(seen.outputs[2], lift.inputs[6])
 
     # Below the horizon (view direction z < 0) the physical sky is a flat
     # dark disc; where a low camera looks past the terrain edge that read
@@ -85,15 +106,6 @@ def get_or_create_sky_world(sun_elevation=0.6, sun_rotation=2.4, sun_energy=1.0)
     ground.inputs[7].default_value = tuple(c * atmosphere.HAZE_BRIGHTNESS for c in atmosphere.DEFAULT_HAZE_COLOR[:3]) + (1.0,)
     links.new(below.outputs["Result"], ground.inputs[0])
     links.new(lift.outputs[2], ground.inputs[6])
-    # Extra dust/aerosol gives a paler, hazier sky dome than the deep
-    # ultramarine the physical model produces at the exposure the addon
-    # uses (-2.7 EV by default). dust_density is Blender 4.x's Nishita
-    # name, aerosol_density the 5.x multiple-scattering model's.
-    if hasattr(sky, "air_density"):
-        sky.air_density = 1.0
-    for prop_name in ("dust_density", "aerosol_density"):
-        if hasattr(sky, prop_name):
-            setattr(sky, prop_name, 2.5)
     links.new(ground.outputs[2], background.inputs["Color"])
 
     return world
@@ -126,19 +138,16 @@ def set_sun_position(world, sun_elevation, sun_rotation):
     that unrelated World's nodes instead of safely no-op'ing."""
     if world is None or not world.use_nodes or world.name != WORLD_NAME:
         return
-    sky = next((n for n in world.node_tree.nodes if n.bl_idname == "ShaderNodeTexSky"), None)
-    if sky is not None:
-        sky.sun_elevation = sun_elevation
-        sky.sun_rotation = sun_rotation
+    for sky in world.node_tree.nodes:
+        if sky.bl_idname == "ShaderNodeTexSky":
+            sky.sun_elevation = sun_elevation
+            sky.sun_rotation = sun_rotation
 
 
 def set_sun_energy(world, energy):
     """Mirrors set_sun_position but targets the Background node's Strength
-    input rather than the sky texture's sun angle - this Strength value is
-    the addon's only 'how bright is the world lit' knob since no separate
-    Sun light object exists in the main generate/night-mode scene (only
-    rendering/showcase.py's one-off showcase render adds an actual Sun
-    light, which this function intentionally does not touch).
+    input rather than the sky texture's sun angle. The sun light
+    (rendering/sun.py) is scaled by the same value.
 
     Same by-name guard as set_sun_position, and even more important here:
     a Background node (unlike a Sky Texture node) exists on almost any

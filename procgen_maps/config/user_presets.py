@@ -13,6 +13,8 @@ import os
 import re
 from typing import Dict, List
 
+from .graphics import GRAPHICS_FIELDS
+
 PRESET_FILE_VERSION = 1
 PRESET_EXTENSION = ".json"
 _SUBDIRECTORY = os.path.join("procgen_maps", "presets")
@@ -26,9 +28,9 @@ PRESET_FIELDS = (
     "lighting_preset", "sun_elevation", "sun_rotation", "night_sun_elevation", "sun_energy_day",
     "sun_energy_night", "window_emission_strength", "street_lamp_energy", "haze_strength", "exposure_day",
     "exposure_night",
-    "showcase_angle", "showcase_width", "showcase_height", "showcase_samples",
-    "export_directory", "export_collision", "export_naming", "export_lods", "export_walkable",
-)
+    "showcase_angle", "showcase_width", "showcase_height", "showcase_samples", "showcase_device",
+    "export_directory", "export_collision", "export_naming", "export_lods", "export_walkable", "export_materials", "graphics_level",
+) + GRAPHICS_FIELDS
 
 _UNSAFE = re.compile(r"[^A-Za-z0-9 _\-\.]+")
 

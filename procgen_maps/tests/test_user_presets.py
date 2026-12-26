@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from procgen_maps.config import user_presets
+from procgen_maps.config.graphics import GRAPHICS_LEVELS
 
 
 def _settings(**overrides):
@@ -16,7 +17,9 @@ def _settings(**overrides):
                 street_lamp_energy=1200.0, haze_strength=0.3, exposure_day=-2.7, exposure_night=1.0,
                 showcase_angle="low", showcase_width=1920, showcase_height=1080, showcase_samples=32,
                 export_directory="//out/", export_collision=True, export_naming="UNITY", export_lods=False,
-                export_walkable=True, stat_objects=999, validation_summary="OK", user_preset_name="x")
+                export_walkable=True, stat_objects=999, validation_summary="OK", user_preset_name="x",
+                showcase_device="CPU", export_materials=True, graphics_level="BALANCED", instancing=True, bloom_threshold=1.6, bloom_size=0.5,
+                **GRAPHICS_LEVELS["BALANCED"])
     base.update(overrides)
     return SimpleNamespace(**base)
 

@@ -81,7 +81,14 @@ def road_clearance(rect: Tuple[float, float, float, float],
     from the rectangle to that road's *edge* (negative when the road
     surface already overlaps the footprint). +inf without roads."""
     best = math.inf
+    min_x, min_y, max_x, max_y = rect
     for (ax, ay, bx, by, width) in roads:
+        # The gap between the bounding boxes is a lower bound, so most roads
+        # of a big city drop out here without the exact test.
+        gap = max((ax if ax < bx else bx) - max_x, min_x - (ax if ax > bx else bx),
+                  (ay if ay < by else by) - max_y, min_y - (ay if ay > by else by))
+        if gap - width / 2.0 >= best:
+            continue
         best = min(best, rect_segment_distance(rect, (ax, ay, bx, by)) - width / 2.0)
     return best
 

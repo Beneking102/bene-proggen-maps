@@ -165,7 +165,9 @@ def build_bridges(graph: StreetGraph, river: RiverSpec, preset, terrain_params, 
             continue
         y = (ay + by) / 2.0
         z_a, z_b = height(ax, ay) + ROAD_LIFT, height(bx, by) + ROAD_LIFT
-        deck_top = min(z_a, z_b) - 0.02
+        # Under the lowest point the road strip reaches anywhere on the span.
+        road_low = min(height(x0 + (x1 - x0) * k / 16.0, y + side * half) for k in range(17) for side in (-1.0, 0.0, 1.0))
+        deck_top = min(z_a, z_b, road_low + ROAD_LIFT) - 0.02
         box(x0, x1, y - half, y + half, deck_top - _DECK_THICKNESS, deck_top, 0)
         # A fascia band along both deck edges so the deck has a visible
         # edge instead of blending into the sidewalk.

@@ -143,6 +143,57 @@ def landscape_masks(xs, ys, city_radius, seed):
     return field, tone, hedge, forest
 
 
+# Ground cover (grass, flowers, ferns) density by field tone; the tones are
+# terrain_mat.FIELD_TONES' bands.
+COVER_BY_TONE = ((0.48, 1.0), (0.66, 0.55), (0.82, 0.8), (0.93, 0.25), (1.01, 0.0))
+FOREST_COVER = 0.4
+CLEARANCE_LIMIT = 4.0      # meters; nothing needs to know about obstacles farther away
+
+
+def cover_density(field, tone, forest):
+    """0..1 ground cover density: full on lawns and meadows, sparse on
+    stubble and under trees, none on ploughed earth. Pure numpy."""
+    by_tone = np.zeros_like(np.asarray(tone, dtype=np.float64))
+    for limit, value in reversed(COVER_BY_TONE):
+        by_tone = np.where(tone < limit, value, by_tone)
+    density = 1.0 + (by_tone - 1.0) * field
+    return density + (np.minimum(density, FOREST_COVER) - density) * forest
+
+
+def obstacle_clearance(axis, segments=(), discs=(), rects=()):
+    """Signed distance in meters (negative inside, capped at
+    CLEARANCE_LIMIT) from every point of the square grid `axis` x `axis`
+    to the nearest obstacle: `segments` (ax, ay, bx, by, half_width),
+    `discs` (x, y, radius), `rects` (x0, y0, x1, y1). Result is indexed
+    [y, x]. Each obstacle only touches its own grid window. Pure numpy."""
+    axis = np.asarray(axis, dtype=np.float64)
+    clearance = np.full((len(axis), len(axis)), CLEARANCE_LIMIT)
+
+    def window(x0, y0, x1, y1):
+        reach = CLEARANCE_LIMIT
+        cols = slice(*np.searchsorted(axis, (x0 - reach, x1 + reach)))
+        rows = slice(*np.searchsorted(axis, (y0 - reach, y1 + reach)))
+        return rows, cols, axis[cols][None, :], axis[rows][:, None]
+
+    def apply(rows, cols, distance):
+        target = clearance[rows, cols]
+        np.minimum(target, distance, out=target)
+
+    for ax, ay, bx, by, half in segments:
+        rows, cols, x, y = window(min(ax, bx) - half, min(ay, by) - half, max(ax, bx) + half, max(ay, by) + half)
+        dx, dy = bx - ax, by - ay
+        t = np.clip(((x - ax) * dx + (y - ay) * dy) / max(dx * dx + dy * dy, 1e-12), 0.0, 1.0)
+        apply(rows, cols, np.hypot(x - ax - t * dx, y - ay - t * dy) - half)
+    for cx, cy, radius in discs:
+        rows, cols, x, y = window(cx - radius, cy - radius, cx + radius, cy + radius)
+        apply(rows, cols, np.hypot(x - cx, y - cy) - radius)
+    for x0, y0, x1, y1 in rects:
+        rows, cols, x, y = window(x0, y0, x1, y1)
+        dx, dy = np.maximum(x0 - x, x - x1), np.maximum(y0 - y, y - y1)
+        apply(rows, cols, np.hypot(np.maximum(dx, 0.0), np.maximum(dy, 0.0)) + np.minimum(np.maximum(dx, dy), 0.0))
+    return clearance
+
+
 def hedgerow_points(city_radius, world_half, seed, rng, step=HEDGE_TREE_STEP, keep=HEDGE_TREE_KEEP):
     """(x, y, scale, rotation_z) tree candidates along the hedgerow
     borders between `FIELD_FULL` x the city radius and the map edge

@@ -88,7 +88,7 @@ def main():
 
     def datablock_counts():
         return {attr: len(getattr(bpy.data, attr)) for attr in
-                ("objects", "meshes", "materials", "lights", "curves", "collections", "node_groups")}
+                ("objects", "meshes", "materials", "lights", "curves", "collections", "node_groups", "images", "lightprobes")}
 
     def regenerate_without_leaks():
         from procgen_maps import validation
@@ -175,16 +175,78 @@ def main():
         _check(f"showcase bounds stay on the map, not the horizon ({bounds_max[0] - bounds_min[0]:.0f} m)",
                bounds_max[0] - bounds_min[0] < 2000.0)
 
+    def graphics():
+        from procgen_maps.assets import scatter
+        from procgen_maps.materials import pbr
+        from procgen_maps.rendering import post, reflections, showcase, sun, volumetrics
+
+        probes = lambda: sum(1 for obj in bpy.data.objects if obj.name.startswith(reflections.PROBE_PREFIX))   # noqa: E731
+        props, cover = scatter.scatter_objects("props"), scatter.scatter_objects("cover")
+        _check(f"one prop scatter and one ground cover object ({len(props)}/{len(cover)})", len(props) == len(cover) == 1)
+        camera = bpy.data.objects.new("smoke_camera", bpy.data.cameras.new("smoke_camera"))
+        scene.collection.objects.link(camera)
+        previous, scene.camera = scene.camera, camera
+        camera.location = props[0].data.vertices[0].co
+        counts = {}
+        for level in ("PERFORMANCE", "BALANCED", "CINEMATIC", "RAIN"):
+            settings.graphics_level = level
+            bpy.context.view_layer.update()
+            instances = {}
+            for instance in bpy.context.evaluated_depsgraph_get().object_instances:
+                if instance.is_instance:
+                    kind = instance.parent.original.get(scatter.SCATTER_PROPERTY)
+                    instances[kind] = instances.get(kind, 0) + 1
+            counts[level] = instances
+            volume = bpy.data.objects.get(volumetrics.DOMAIN_NAME) is not None
+            _check(f"{level}: every prop is instanced ({instances})", instances.get("props") == len(props[0].data.vertices))
+            _check(f"{level}: ground cover follows the setting", (instances.get("cover", 0) > 0) == settings.ground_cover)
+            _check(f"{level}: fog volume follows the setting", volume == (settings.volumetric_strength > 0.0))
+            _check(f"{level}: reflection probes follow the setting ({probes()})",
+                   (probes() > 0) == settings.planar_reflections)
+            image = bpy.data.images.get(pbr._image_name("asphalt", "Color"))
+            _check(f"{level}: textures at {settings.pbr_resolution} px",
+                   image is not None and image.size[0] == int(settings.pbr_resolution))
+        _check("cinematic grows more ground cover than balanced",
+               counts["CINEMATIC"].get("cover", 0) > counts["BALANCED"].get("cover", 0))
+        _check("post chain accepted by the scene", post.apply(scene, 0.5, 1.0, 0.5, "CINEMATIC", 1.0, 0.2))
+        light = bpy.data.objects.get(sun.SUN_NAME)
+        _check("sun light on by day", light is not None and not light.hide_render and light.data.energy > 10.0)
+        settings.night_mode = True
+        _check("sun light off at night", light.hide_render)
+        _check("street lamps lit at night", any(obj.type == 'LIGHT' and obj.name.startswith("street_lamp")
+                                                and not obj.hide_render for obj in bpy.data.objects))
+        settings.night_mode = False
+        with scatter.expanded() as swap:
+            _check("scatter expands to one object per prop", len(swap.created) == len(props[0].data.vertices))
+        _check("scatter back in the scene afterwards", bool(props[0].users_collection))
+        settings.instancing = False
+        bpy.ops.procgen_maps.generate_city()
+        _check("instancing off: single objects, no scatter", not scatter.scatter_objects()
+               and any(obj.type == 'EMPTY' and obj.instance_collection for obj in bpy.data.objects))
+        settings.instancing = True
+        settings.graphics_level = "BALANCED"
+        bpy.ops.procgen_maps.generate_city()
+        scene.camera = previous
+        bpy.data.cameras.remove(camera.data)
+
+    # `-- --parts=core,graphics,...` runs a subset, so the parts can run in
+    # parallel processes; without it everything runs.
+    chosen = next((arg.split("=", 1)[1].split(",") for arg in sys.argv if arg.startswith("--parts=")),
+                  ["core", "graphics", "gltf", "exports", "fbx", "render"])
     _run_stage("Generate terrain", generate_terrain)
     _run_stage("Generate city", generate_city)
     _run_stage("Generate dungeon", generate_dungeon)
-    _run_stage("Toggle night mode", night_mode)
-    _run_stage("Regenerate without leaks", regenerate_without_leaks)
-    _run_stage("Terrain reset on city regenerate", terrain_reset_on_city_regenerate)
-    _run_stage("Terrain stays under the roads", terrain_under_roads)
-    _run_stage("Validate map", validate_map)
-    _run_stage("Custom presets", custom_presets)
-    _run_stage("Showcase bounds ignore the horizon", showcase_bounds_ignore_horizon)
+    if "core" in chosen:
+        _run_stage("Toggle night mode", night_mode)
+        _run_stage("Regenerate without leaks", regenerate_without_leaks)
+        _run_stage("Terrain reset on city regenerate", terrain_reset_on_city_regenerate)
+        _run_stage("Terrain stays under the roads", terrain_under_roads)
+        _run_stage("Validate map", validate_map)
+        _run_stage("Custom presets", custom_presets)
+        _run_stage("Showcase bounds ignore the horizon", showcase_bounds_ignore_horizon)
+    if "graphics" in chosen:
+        _run_stage("Graphics features", graphics)
+        _run_stage("Validate map after the graphics stage", validate_map)
 
     with tempfile.TemporaryDirectory(prefix="procgen_maps_smoke_") as tmp_dir:
         settings.export_directory = tmp_dir
@@ -204,21 +266,39 @@ def main():
             _check(f"{filename} written and non-empty",
                    os.path.isfile(filepath) and os.path.getsize(filepath) > 0)
 
-        _run_stage("Export glTF", lambda: export_and_check("export_gltf", "procgen_maps.glb"))
+        def export_graphics():
+            _check("export_graphics FINISHED", bpy.ops.procgen_maps.export_graphics() == {'FINISHED'})
+            folder = os.path.join(tmp_dir, "procgen_maps_graphics")
+            files = [name for _root, _dirs, names in os.walk(folder) for name in names]
+            _check(f"texture maps and LUTs written ({len(files)})", len(files) > 80)
 
         def verify_game_glb():
             from procgen_maps.exporters import game_export
 
-            before = {attr: len(getattr(bpy.data, attr)) for attr in ("objects", "meshes", "collections")}
+            before = {attr: len(getattr(bpy.data, attr)) for attr in ("objects", "meshes", "collections", "materials", "images")}
             names_before = sorted(obj.name for obj in bpy.data.objects)
-            counts = game_export.verify_glb(os.path.join(tmp_dir, "procgen_maps.glb"))
-            _check(f"re-imported GLB has objects ({counts['objects']})", counts["objects"] > 0)
-            _check(f"re-imported GLB has City/Terrain/Dungeon roots ({counts['roots']})", counts["roots"] == 3)
-            _check(f"re-imported GLB has collision objects ({counts['collision']})", counts["collision"] > 0)
-            _check(f"re-imported GLB has LOD0/LOD1 pairs ({counts['lod0']}/{counts['lod1']})",
+            # The full file is checked by its JSON: importing thousands of
+            # collider nodes takes Blender most of ten minutes. A second
+            # export without them goes through the real importer below.
+            path = os.path.join(tmp_dir, "procgen_maps.glb")
+            counts = game_export.summarize_glb(game_export.read_glb(path))
+            _check(f"GLB has objects ({counts['objects']})", counts["objects"] > 0)
+            _check(f"GLB has City/Terrain/Dungeon roots ({counts['roots']})", counts["roots"] == 3)
+            _check(f"GLB has collision objects ({counts['collision']})", counts["collision"] > 0)
+            _check(f"GLB has LOD0/LOD1 pairs ({counts['lod0']}/{counts['lod1']})",
                    counts["lod0"] > 0 and counts["lod1"] > 0)
-            _check(f"re-imported GLB has walkable meshes ({counts['walkable']})", counts["walkable"] == 2)
-            after = {attr: len(getattr(bpy.data, attr)) for attr in ("objects", "meshes", "collections")}
+            _check(f"GLB has walkable meshes ({counts['walkable']})", counts["walkable"] == 2)
+            _check(f"GLB has textured materials ({counts['textured']} of {counts['materials']}, {counts['textures']} images)",
+                   counts["textured"] > 10 and counts["textures"] > 10)
+            _check("horizon skirt left out of the full GLB", counts["horizon"] == 0)
+            settings.export_collision = settings.export_lods = False
+            bpy.ops.procgen_maps.export_gltf()
+            settings.export_collision = settings.export_lods = True
+            counts = game_export.verify_glb(path)
+            _check(f"Blender imports the GLB ({counts['objects']} objects, {counts['materials']} materials, "
+                   f"{counts['textures']} images)",
+                   counts["objects"] > 100 and counts["materials"] > 10 and counts["textures"] > 10 and counts["roots"] == 3)
+            after = {attr: len(getattr(bpy.data, attr)) for attr in before}
             _check(f"export + re-import leave the scene unchanged {before} -> {after}", before == after)
             _check("export restores every object name", names_before == sorted(obj.name for obj in bpy.data.objects))
             _check("horizon skirt left out of the GLB", counts.get("horizon", 0) == 0)
@@ -226,17 +306,26 @@ def main():
             _check("horizon skirt back in the scene after the export", horizon is not None and horizon.users_collection)
             settings.export_naming = "UNITY"
             bpy.ops.procgen_maps.export_gltf()
-            counts = game_export.verify_glb(os.path.join(tmp_dir, "procgen_maps.glb"))
-            _check(f"Unity naming: _col colliders present ({counts['collision']})", counts["collision"] > 0)
+            glb = game_export.read_glb(os.path.join(tmp_dir, "procgen_maps.glb"))
+            colliders = sum(1 for node in glb["nodes"] if node.get("name", "").endswith("_col"))
+            _check(f"Unity naming: _col colliders present ({colliders})", colliders > 0)
+            _check("no helper lights or probes in the GLB", not any("ProcgenMaps_Sun" in node.get("name", "")
+                                                                    for node in glb["nodes"]))
             settings.export_naming = "GODOT"
 
-        _run_stage("Verify game GLB", verify_game_glb)
-        _run_stage("Export JSON", lambda: export_and_check("export_json", "procgen_maps.json"))
-        _run_stage("Export SVG", lambda: export_and_check("export_svg", "procgen_maps.svg"))
-        _run_optional_export("Export FBX", lambda: export_and_check("export_fbx", "procgen_maps.fbx"))
-        _run_optional_export("Export USDZ", lambda: export_and_check("export_usdz", "procgen_maps.usdz"))
-        _run_stage("Render showcase", lambda: export_and_check("render_showcase", "procgen_maps_showcase.png"))
-        _run_stage("Render interior", lambda: export_and_check("render_interior", "procgen_maps_interior.png"))
+        if "gltf" in chosen:
+            _run_stage("Export glTF", lambda: export_and_check("export_gltf", "procgen_maps.glb"))
+            _run_stage("Verify game GLB", verify_game_glb)
+        if "exports" in chosen:
+            _run_stage("Export JSON", lambda: export_and_check("export_json", "procgen_maps.json"))
+            _run_stage("Export SVG", lambda: export_and_check("export_svg", "procgen_maps.svg"))
+            _run_stage("Export textures and LUTs", export_graphics)
+            _run_optional_export("Export USDZ", lambda: export_and_check("export_usdz", "procgen_maps.usdz"))
+        if "fbx" in chosen:
+            _run_optional_export("Export FBX", lambda: export_and_check("export_fbx", "procgen_maps.fbx"))
+        if "render" in chosen:
+            _run_stage("Render showcase", lambda: export_and_check("render_showcase", "procgen_maps_showcase.png"))
+            _run_stage("Render interior", lambda: export_and_check("render_interior", "procgen_maps_interior.png"))
 
     procgen_maps.unregister()
     _check("no leftover Scene.procgen_maps after unregister", not hasattr(bpy.types.Scene, "procgen_maps"))

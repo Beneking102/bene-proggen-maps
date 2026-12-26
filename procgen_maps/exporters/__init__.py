@@ -1,4 +1,4 @@
-"""glTF, FBX, USDZ, SVG and JSON exporters.
+"""glTF, FBX, USDZ, SVG, JSON and texture/LUT exporters.
 
 No bpy.types classes are defined in this subpackage (export operators live
 in ui/operators.py, which imports each exporter module lazily inside its

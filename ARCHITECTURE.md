@@ -125,6 +125,36 @@ walkable objects, renames, instance-collection swaps) around one
 `bpy.ops.export_scene.gltf` call and `_Surgery.restore` puts every
 name, parent and datablock back - an export never changes the scene.
 
+## Graphics
+
+Same split as everywhere: the math is pure numpy and tested without
+Blender, a thin layer turns it into nodes and objects.
+
+| Feature | Pure Python | Blender side |
+|---|---|---|
+| Instancing | `assets/foliage.py`, `assets/cover.py`, `landscape.obstacle_clearance` | `assets/scatter.py` (Geometry Nodes) |
+| PBR textures | `materials/pbr_textures.py` | `materials/pbr.py`, `materials/node_builder.py` |
+| Planar reflections, puddles | `reflections.fit_plane`, `river_pieces`, `wetness.puddle_threshold` | `rendering/reflections.py`, `materials/wetness.py` |
+| Bloom, grading | `rendering/grading.py` (looks, LUTs) | `rendering/post.py` (compositor, 4.x and 5.x) |
+| Volumetric light | `volumetrics.density_at` | `rendering/volumetrics.py` |
+| Sunlight for EEVEE | `sun.irradiance`, `sun.direction` | `rendering/sun.py` |
+
+- `config/graphics.py` holds the four quality levels; `ui/operators.py`'s
+  `apply_graphics` applies the current values to the scene. Everything
+  except instancing works live, without a regenerate.
+- Helper objects (sun, fog domain, reflection probes) live in the
+  collection `ProcgenMaps_Graphics`. `rendering/stage.py`'s `hidden()`
+  takes them out of the scene during an export.
+- Exporters cannot read a Geometry Nodes scatter, so
+  `scatter.expanded()` swaps it for plain instances during an export.
+- `exporters/game_materials.py` replaces the procedural shaders by plain
+  textured materials for the glTF and undoes it afterwards. Anything that
+  exists only in a shader (road markings) is missing there.
+- `exporters/graphics_export.py` writes the texture maps and LUTs as files.
+
+EEVEE reflection probes work only with ray tracing switched on, and they
+have to sit slightly above the surface, or they see its underside.
+
 ## Generation dataflow
 
 **Terrain** (`generators/terrain.py`) is standalone: `TerrainParams` in,
@@ -311,8 +341,10 @@ Object name prefixes:
   per node an asphalt fan sized by that node's widest street and the
   sidewalk corner pieces (`corner_sidewalk_paths`). Before v0.12.0 this
   was one object per edge and per 3+-degree node.
-- `<asset_id>_inst` - one Empty per placed prop, e.g. `tree_03_inst`,
-  `street_lamp_inst`, `parked_car_inst` (`assets/factory.py`'s `spawn`).
+- `ProcgenMaps_PropScatter`, `ProcgenMaps_GroundCover` - the instanced
+  trees / cars / benches and the grass, one object each (`assets/scatter.py`).
+- `<asset_id>_inst` - one Empty per placed prop that is not instanced, e.g.
+  `street_lamp_inst`; with instancing off also trees and cars (`assets/factory.py`'s `spawn`).
 - `ProcgenMaps_AssetSrc_<asset_id>_<detail>` /
   `ProcgenMaps_AssetMaster_<asset_id>_<detail>` - the never-linked source
   collection and master mesh object each (asset_id, LOD detail) pair
@@ -377,3 +409,5 @@ read back with `obj.get("key")`):
   exported GLB (`game_export.verify_glb`) and checks the roots, collider,
   LOD and walkable counts, and that the scene is unchanged afterwards.
   See `DEPLOYMENT.md` for how to invoke Blender headlessly.
+- `test_graphics.py` covers the graphics math and the texture, LUT and PNG
+  writers.

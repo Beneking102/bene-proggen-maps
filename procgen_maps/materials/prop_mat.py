@@ -12,17 +12,26 @@ even though Material Preview/Rendered would show the right color.
 
 _COLORS = {
     "tree_trunk": (0.25, 0.16, 0.08, 1.0),
-    "tree_canopy": (0.14, 0.40, 0.12, 1.0),
+    "tree_canopy": (0.070, 0.165, 0.035, 1.0),
     "lamp_pole": (0.15, 0.15, 0.17, 1.0),
     "lamp_head": (0.85, 0.80, 0.55, 1.0),
     "bench": (0.32, 0.20, 0.10, 1.0),
     "car": (0.32, 0.42, 0.55, 1.0),
+    "car_glass": (0.015, 0.02, 0.025, 1.0),
+    "car_tyre": (0.018, 0.018, 0.018, 1.0),
+    "car_light": (0.80, 0.82, 0.85, 1.0),
+    "car_taillight": (0.35, 0.01, 0.01, 1.0),
+    "cover_grass": (0.060, 0.170, 0.030, 1.0),
+    "cover_fern": (0.030, 0.105, 0.022, 1.0),
+    "cover_flower_white": (0.80, 0.80, 0.76, 1.0),
+    "cover_flower_yellow": (0.80, 0.55, 0.03, 1.0),
+    "cover_stone": (0.24, 0.23, 0.21, 1.0),
     "sign_pole": (0.20, 0.20, 0.20, 1.0),
     "sign_board": (0.90, 0.90, 0.85, 1.0),
     "rooftop_unit": (0.55, 0.55, 0.58, 1.0),
     "rooftop_tank": (0.45, 0.30, 0.18, 1.0),
     "park_path": (0.62, 0.58, 0.50, 1.0),
-    "water": (0.05, 0.18, 0.26, 1.0),
+    "water": (0.018, 0.070, 0.085, 1.0),
     "bridge": (0.40, 0.40, 0.42, 1.0),
     "furniture_wood": (0.45, 0.30, 0.18, 1.0),
     "furniture_soft": (0.55, 0.20, 0.22, 1.0),
@@ -38,6 +47,10 @@ _COLORS = {
 
 _ROUGHNESS_OVERRIDES = {
     "car": 0.35,
+    "car_glass": 0.05,
+    "car_tyre": 0.9,
+    "car_light": 0.1,
+    "car_taillight": 0.15,
     "lamp_head": 0.4,
     "furniture_metal": 0.3,
     "interior_floor": 0.6,
@@ -54,7 +67,9 @@ _ROUGHNESS_OVERRIDES = {
 # street of identical tree/car meshes doesn't read as copy-paste: (hue
 # shift range, value/brightness range).
 _PER_INSTANCE_VARIATION = {
-    "tree_canopy": (0.05, (0.75, 1.25)),
+    "tree_canopy": (0.045, (0.7, 1.35)),
+    "cover_fern": (0.03, (0.7, 1.3)),
+    "cover_stone": (0.02, (0.6, 1.4)),
     "tree_trunk": (0.02, (0.8, 1.2)),
     "bench": (0.02, (0.8, 1.15)),
 }
@@ -70,11 +85,49 @@ _CAR_PALETTE = (
 )
 
 
+# Texture set per key (materials/pbr_textures.py): (set, world space?, bump
+# strength). World space for big static ground pieces, object space for
+# anything that is instanced and rotated.
+_TEXTURES = {
+    "tree_trunk": ("bark", False, 0.9),
+    "bench": ("wood", False, 0.6),
+    "rooftop_unit": ("metal", False, 0.4),
+    "rooftop_tank": ("wood", False, 0.6),
+    "park_path": ("paving", True, 0.8),
+    "bridge": ("concrete", True, 0.7),
+    "furniture_wood": ("wood", False, 0.6),
+    "furniture_soft": ("carpet", False, 0.6),
+    "furniture_metal": ("metal", False, 0.4),
+    "furniture_crate": ("wood", False, 0.7),
+    "interior_floor": ("wood", True, 0.5),
+    "interior_ceiling": ("ceiling_tiles", True, 0.6),
+    "fountain_stone": ("concrete", False, 0.7),
+    "parking_asphalt": ("asphalt", True, 0.8),
+    "cover_stone": ("rock", False, 0.6),
+}
+_WET_KEYS = ("park_path", "parking_asphalt", "parking_line", "bridge")
+_LEAF_KEYS = ("tree_canopy", "cover_grass", "cover_fern", "cover_flower_white", "cover_flower_yellow")
+
+LAMP_GLOW_NODE_NAME = "ProcgenMaps_LampGlow"
+LAMP_GLOW_COLOR = (1.0, 0.72, 0.36, 1.0)
+LAMP_GLOW_PER_WATT = 0.03     # emission of a lamp head per watt of its light
+
+
+def set_lamp_glow(strength: float):
+    """Emission strength of every street lamp head (0 = off, by day)."""
+    import bpy
+
+    mat = bpy.data.materials.get("ProcgenMaps_Prop_lamp_head")
+    node = mat.node_tree.nodes.get(LAMP_GLOW_NODE_NAME) if mat is not None and mat.use_nodes else None
+    if node is not None:
+        node.outputs[0].default_value = float(strength)
+
+
 def get_or_create_prop_material(key: str):
     """The shared prop material for `category` (created once; per-instance variation via Object Info)."""
     import bpy
 
-    from . import atmosphere
+    from . import atmosphere, pbr, wetness
 
     name = f"ProcgenMaps_Prop_{key}"
     existing = bpy.data.materials.get(name)
@@ -93,8 +146,103 @@ def get_or_create_prop_material(key: str):
             _add_car_palette(mat, bsdf)
         elif key in _PER_INSTANCE_VARIATION:
             _add_instance_variation(mat, bsdf, color, *_PER_INSTANCE_VARIATION[key])
+        elif key == "cover_grass":
+            _add_grass_shading(mat, bsdf)
+        elif key == "lamp_head":
+            glow = mat.node_tree.nodes.new("ShaderNodeValue")
+            glow.name = LAMP_GLOW_NODE_NAME
+            glow.outputs[0].default_value = 0.0
+            bsdf.inputs["Emission Color"].default_value = LAMP_GLOW_COLOR
+            mat.node_tree.links.new(glow.outputs[0], bsdf.inputs["Emission Strength"])
+        elif key == "water":
+            _add_ripples(mat, bsdf)
+        if key in _TEXTURES:
+            set_name, world, strength = _TEXTURES[key]
+            pbr.texture_principled(mat, set_name, world=world, strength=strength)
+            if set_name == "metal":
+                bsdf.inputs["Metallic"].default_value = 0.8
+        if key in _WET_KEYS:
+            wetness.apply(mat)
+        if key in _LEAF_KEYS:
+            _add_translucency(mat, bsdf)
     atmosphere.apply_haze(mat)
     return mat
+
+
+def _add_translucency(mat, bsdf, amount=0.35):
+    """Let light through leaves and blades: a backlit crown glows instead
+    of turning black."""
+    nodes, links = mat.node_tree.nodes, mat.node_tree.links
+    output = next(n for n in nodes if n.bl_idname == "ShaderNodeOutputMaterial")
+    translucent = nodes.new("ShaderNodeBsdfTranslucent")
+    base = bsdf.inputs["Base Color"]
+    if base.is_linked:
+        links.new(base.links[0].from_socket, translucent.inputs["Color"])
+    else:
+        translucent.inputs["Color"].default_value = base.default_value
+    mix = nodes.new("ShaderNodeMixShader")
+    mix.inputs["Fac"].default_value = amount
+    links.new(bsdf.outputs["BSDF"], mix.inputs[1])
+    links.new(translucent.outputs["BSDF"], mix.inputs[2])
+    # Leaves carry normals that point out of the whole crown (blades: up).
+    # Renderers flip them on faces seen from behind, which blackens every
+    # second leaf - flip those back.
+    geometry = nodes.new("ShaderNodeNewGeometry")
+    side = nodes.new("ShaderNodeMapRange")
+    side.inputs["To Min"].default_value, side.inputs["To Max"].default_value = 1.0, -1.0
+    links.new(geometry.outputs["Backfacing"], side.inputs["Value"])
+    outward = nodes.new("ShaderNodeVectorMath")
+    outward.operation = 'SCALE'
+    links.new(geometry.outputs["Normal"], outward.inputs[0])
+    links.new(side.outputs["Result"], outward.inputs["Scale"])
+    for shader in (bsdf, translucent):
+        links.new(outward.outputs["Vector"], shader.inputs["Normal"])
+    links.new(mix.outputs["Shader"], output.inputs["Surface"])
+    bsdf.inputs["Specular IOR Level"].default_value = 0.25
+
+
+def _add_grass_shading(mat, bsdf):
+    """Grass takes the tone of the field it grows in (the terrain's own
+    attributes reach the instances through the scatter nodes), darker at
+    the root, with a little variation per tuft."""
+    from . import terrain_mat
+    from .node_builder import NodeBuilder
+
+    nb = NodeBuilder(mat.node_tree)
+    links = mat.node_tree.links
+
+    def instance_attribute(name):
+        node = nb.new("ShaderNodeAttribute")
+        node.attribute_type = 'INSTANCER'
+        node.attribute_name = name
+        return node.outputs["Fac"]
+
+    ramp = nb.new("ShaderNodeValToRGB")
+    terrain_mat.configure_field_ramp(ramp.color_ramp)
+    links.new(instance_attribute("procgen_maps_field_tone"), ramp.inputs["Fac"])
+    lawn = nb.mix_color(0.65, terrain_mat.GRASS_DARK, terrain_mat.GRASS_LIGHT)
+    tone = nb.mix_color(instance_attribute("procgen_maps_field"), lawn, ramp.outputs["Color"])
+    height = nb.new("ShaderNodeSeparateXYZ")
+    links.new(nb.new("ShaderNodeTexCoord").outputs["Object"], height.inputs["Vector"])
+    vary = nb.map_range(nb.new("ShaderNodeObjectInfo").outputs["Random"], 0.0, 1.0, 0.85, 1.5)
+    scaled = nb.new("ShaderNodeVectorMath")
+    scaled.operation = 'SCALE'
+    links.new(tone, scaled.inputs[0])
+    links.new(nb.math('MULTIPLY', nb.map_range(height.outputs["Z"], 0.0, 0.16, 0.45, 1.35), vary), scaled.inputs["Scale"])
+    links.new(scaled.outputs["Vector"], bsdf.inputs["Base Color"])
+
+
+def _add_ripples(mat, bsdf):
+    """Small wind ripples: enough to break up the reflection, not enough to lose it."""
+    from . import pbr
+    from .node_builder import NodeBuilder
+
+    nb = NodeBuilder(mat.node_tree)
+    place = pbr.position(mat.node_tree)
+    waves = nb.math('ADD', nb.math('MULTIPLY', nb.noise(place, 0.9, detail=2.0), 0.05),
+                    nb.math('MULTIPLY', nb.noise(place, 5.0, detail=3.0), 0.008))
+    mat.node_tree.links.new(pbr.bump(mat.node_tree, waves, strength=0.5), bsdf.inputs["Normal"])
+    bsdf.inputs["IOR"].default_value = 1.33
 
 
 def _add_instance_variation(mat, bsdf, color, hue_range, value_range):

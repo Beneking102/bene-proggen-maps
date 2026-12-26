@@ -1,0 +1,150 @@
+"""Leaf, needle and blade geometry for the detailed trees and the ground cover.
+
+Pure Python (no bpy): every function returns plain (verts, faces, normals)
+lists, deterministic per seed. Instancing (assets/scatter.py) stores each
+mesh once however often it is placed, which is what makes a tree with a
+thousand leaves affordable in a forest of five thousand.
+
+Leaf normals point away from the crown's center instead of along each
+tiny leaf: the crown then shades like one soft volume, not like confetti.
+"""
+import math
+import random
+from typing import List, Tuple
+
+Vec = Tuple[float, float, float]
+
+
+def _unit(v) -> Vec:
+    length = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) or 1.0
+    return v[0] / length, v[1] / length, v[2] / length
+
+
+def _cross(a, b) -> Vec:
+    return a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]
+
+
+def _add(a, b, scale=1.0) -> Vec:
+    return a[0] + b[0] * scale, a[1] + b[1] * scale, a[2] + b[2] * scale
+
+
+def _random_direction(rng) -> Vec:
+    z = rng.uniform(-1.0, 1.0)
+    angle = rng.uniform(0.0, math.tau)
+    r = math.sqrt(max(0.0, 1.0 - z * z))
+    return r * math.cos(angle), r * math.sin(angle), z
+
+
+class _Leaves:
+    def __init__(self):
+        self.verts: List[Vec] = []
+        self.faces: List[Tuple[int, ...]] = []
+        self.normals: List[Vec] = []
+
+    def rhombus(self, base, tip_direction, side_direction, length, width, normal):
+        """A pointed quad growing from `base`."""
+        start = len(self.verts)
+        middle = _add(base, tip_direction, length * 0.45)
+        self.verts += [base, _add(middle, side_direction, width / 2.0), _add(base, tip_direction, length),
+                       _add(middle, side_direction, -width / 2.0)]
+        face = (start, start + 1, start + 2, start + 3)
+        # Front side outward: engines flip the normal of a back side, so a
+        # leaf seen from behind would be lit from inside the crown.
+        facing = _cross(side_direction, tip_direction)
+        if facing[0] * normal[0] + facing[1] * normal[1] + facing[2] * normal[2] < 0.0:
+            face = face[::-1]
+        self.faces.append(face)
+        self.normals += [normal] * 4
+
+    def result(self):
+        return self.verts, self.faces, self.normals
+
+
+def leaf_crown(lobes, count: int, leaf_size: float, seed: str):
+    """Leaves on the shells of spherical `lobes` [(x, y, z, radius)],
+    shared out by surface area; leaves buried in another lobe are skipped."""
+    rng = random.Random(f"crown:{seed}")
+    leaves = _Leaves()
+    weights = [radius * radius for (_x, _y, _z, radius) in lobes]
+    center = tuple(sum(lobe[i] * w for lobe, w in zip(lobes, weights)) / sum(weights) for i in range(3))
+    for lobe, weight in zip(lobes, weights):
+        x, y, z, radius = lobe
+        for _ in range(int(count * weight / sum(weights))):
+            out = _random_direction(rng)
+            point = _add((x, y, z), out, radius * rng.uniform(0.80, 1.08))
+            if any(other is not lobe and math.dist(point, other[:3]) < other[3] * 0.72 for other in lobes):
+                continue
+            tip = _unit(_add(_add(out, _random_direction(rng), 0.85), (0.0, 0.0, -0.35)))
+            side = _unit(_cross(tip, _random_direction(rng)))
+            size = leaf_size * rng.uniform(0.7, 1.3)
+            soft = _unit(_add(_unit(_add(point, center, -1.0)), _random_direction(rng), 0.35))
+            leaves.rhombus(point, tip, side, size, size * 0.7, soft)
+    return leaves.result()
+
+
+def conifer_crown(radius: float, height: float, base_z: float, count: int, seed: str):
+    """Drooping needle sprays in tiers around a trunk: a conifer."""
+    rng = random.Random(f"conifer:{seed}")
+    leaves = _Leaves()
+    tiers = max(6, int(height / 0.38))
+    for index in range(count):
+        # More sprays low down, where the tiers are wider.
+        t = 1.0 - math.sqrt(1.0 - (index + rng.random()) / count * 0.985)
+        t = (math.floor(t * tiers) + rng.uniform(0.0, 0.35)) / tiers
+        reach = radius * (1.0 - t) * rng.uniform(0.85, 1.08) + 0.06
+        angle = rng.uniform(0.0, math.tau)
+        out = (math.cos(angle), math.sin(angle), 0.0)
+        start = reach * rng.uniform(0.15, 0.55)
+        droop = rng.uniform(-0.55, -0.2)
+        side = _unit((-out[1], out[0], rng.uniform(-0.25, 0.25)))
+        base = (out[0] * start, out[1] * start, base_z + height * t + 0.12)
+        length = reach - start + 0.1
+        leaves.rhombus(base, _unit((out[0], out[1], droop)), side, length, max(0.12, length * 0.42),
+                       _unit((out[0], out[1], 0.55)))
+    return leaves.result()
+
+
+def grass_tuft(blades: int, height: float, spread: float, seed: str):
+    """Curved, tapering blades (two segments each) fanning out from one spot."""
+    rng = random.Random(f"grass:{seed}")
+    verts: List[Vec] = []
+    faces: List[Tuple[int, ...]] = []
+    normals: List[Vec] = []
+    for _ in range(blades):
+        angle, r = rng.uniform(0.0, math.tau), spread * math.sqrt(rng.random())
+        bx, by = r * math.cos(angle), r * math.sin(angle)
+        lean = rng.uniform(0.0, math.tau)
+        dx, dy = math.cos(lean), math.sin(lean)
+        tall = height * rng.uniform(0.55, 1.15)
+        bend = tall * rng.uniform(0.15, 0.6)
+        width = rng.uniform(0.005, 0.010)
+        start = len(verts)
+        # Slightly buried, so a tuft on a slope never floats.
+        for along, up, w in ((0.0, -0.04, width), (bend * 0.35, tall * 0.55, width * 0.8)):
+            for sign in (-1.0, 1.0):
+                verts.append((bx + dx * along - dy * w * sign, by + dy * along + dx * w * sign, up))
+        verts.append((bx + dx * bend, by + dy * bend, tall))
+        faces += [(start, start + 1, start + 3, start + 2), (start + 2, start + 3, start + 4)]
+        # Mostly up: blades then pick up the same light as the ground they stand on.
+        normals += [_unit((dx * 0.3, dy * 0.3, 1.0))] * 5
+    return verts, faces, normals
+
+
+def fern(fronds: int, length: float, seed: str):
+    """Arching fronds of paired leaflets."""
+    rng = random.Random(f"fern:{seed}")
+    leaves = _Leaves()
+    for index in range(fronds):
+        angle = math.tau * index / fronds + rng.uniform(-0.25, 0.25)
+        out = (math.cos(angle), math.sin(angle), 0.0)
+        side = (-out[1], out[0], 0.0)
+        reach = length * rng.uniform(0.75, 1.1)
+        for step in range(1, 9):
+            t = step / 8.0
+            along = reach * t
+            point = (out[0] * along, out[1] * along, reach * (0.95 * t - 0.80 * t * t))
+            leaflet = reach * 0.30 * math.sin(math.pi * min(0.95, t * 0.85 + 0.12))
+            for sign in (-1.0, 1.0):
+                tip = _unit((out[0] * 0.5 + side[0] * sign, out[1] * 0.5 + side[1] * sign, -0.15))
+                leaves.rhombus(point, tip, out, leaflet, leaflet * 0.36, _unit((out[0] * 0.4, out[1] * 0.4, 1.0)))
+    return leaves.result()

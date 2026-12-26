@@ -2,7 +2,7 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPL%20v3-blue.svg)](LICENSE)
 
-![Kleinstadt, seed 4 - the city in its countryside: fields, hedgerows, woods, a village on the country road](docs/progression/v0.15.0-hero-countryside.png)
+![Kleinstadt, seed 7 - a street at golden hour with volumetric light](docs/progression/v0.16.0-golden-hour.png)
 
 **Procgen Maps** is a Blender add-on that generates a whole map in a few
 seconds: a city with streets, buildings, parks, a river and its bridges,
@@ -15,7 +15,8 @@ seed, and runs headless as well as in the editor. Targets Blender 4.2+
 
 | | |
 |---|---|
-| ![Metropole overview](docs/progression/v0.15.0-metropole-overview.png) | ![Country road](docs/progression/v0.15.0-country-road.png) |
+| ![Rain at night](docs/progression/v0.16.0-rain-night.png) | ![River by day](docs/progression/v0.16.0-river.png) |
+| ![Countryside](docs/progression/v0.15.0-hero-countryside.png) | ![Overview at night](docs/progression/v0.16.0-overview-night.png) |
 
 A 10 s flyover: [docs/progression/v0.15.0-flyover.mp4](docs/progression/v0.15.0-flyover.mp4).
 The full visual history, version by version, is in [`PROGRESSION.md`](PROGRESSION.md).
@@ -55,6 +56,12 @@ cells in their own tones (meadow, crop, barley, stubble, ploughed earth)
 with hedgerows and trees along the field borders, woods in clumps with a
 humus floor under the trees, rock on slopes and snow on real peaks; the
 map ends in a horizon that fades into the haze instead of a cliff.
+
+**Graphics.** Instanced trees, cars and ground cover (Geometry Nodes, with
+detail by distance), tileable PBR textures computed at generate time, planar
+reflections on water and wet roads, bloom on everything that glows,
+volumetric light and seven color looks. Four levels from *Performance* to
+*Cinematic* set it all at once; every value also has its own slider.
 
 **Dungeon.** A BSP dungeon on up to four stacked levels joined by
 staircases, in a crypt, cave or castle theme: doors with lintels,
@@ -100,16 +107,18 @@ on purpose.
 
 1. Press `N` in the 3D Viewport and open the **Procgen Maps** tab.
 2. Pick a preset and a seed (the dice button picks a random one).
-3. Click **Generate All**. A Kleinstadt takes a few seconds, a Metropole
-   about ten; the viewport switches to Material Preview with the scene's
+3. Click **Generate All**. A Kleinstadt takes about ten seconds the first
+   time (the textures are computed once), a Metropole about twenty; the viewport switches to Material Preview with the scene's
    sky so you see the real materials. The console prints one timed line
    per stage.
 4. Try **Night Mode**, the **Lighting** presets and sliders (they apply
    live), and **Generate Dungeon** with a theme and level count.
-5. **Showcase Render** writes an auto-framed Cycles still into the export
+5. Pick a level in the **Graphics** panel, then fine-tune the sliders.
+6. **Showcase Render** writes an auto-framed Cycles still into the export
    directory; **Export** writes the glTF (with the game-engine options in
-   the box), FBX, USDZ, SVG or JSON.
-6. **Validate & Stats** checks the map and shows object / vertex counts
+   the box), FBX, USDZ, SVG or JSON. **Textures & LUTs** writes the texture
+   maps and color looks as files for a game engine.
+7. **Validate & Stats** checks the map and shows object / vertex counts
    and the last generate time. **Custom Presets** saves the current panel
    state under a name and loads it back later (JSON files in Blender's
    user config folder; the folder button opens it).
@@ -126,11 +135,12 @@ procgen_maps/
   config/        presets (the four archetypes), global settings, custom-preset files
   generators/    terrain, landscape (fields/hedges/woods), city/ (layout, zones, streets,
                  buildings, parks, water, props, signage, countryside, ...), dungeon
-  materials/     procedural shaders: facade, window, roof, road, sidewalk, terrain, props,
+  materials/     PBR texture generator and procedural shaders: facade, window, roof, road, sidewalk, terrain, props,
                  dungeon, sky world, aerial perspective
-  assets/        placeholder prop meshes + instance-collection factory with LOD
-  rendering/     camera framing + showcase render
-  exporters/     game glTF, FBX, USDZ, SVG, JSON
+  assets/        prop, foliage and ground cover meshes, Geometry Nodes scatter, LOD
+  rendering/     camera framing, showcase render, sun, reflections, volumetrics,
+                 bloom and color grading
+  exporters/     game glTF with textures, FBX, USDZ, SVG, JSON, texture maps + LUTs
   ui/            property group, operators, panels
   validation.py  the map validator (pure-Python plan checks + scene checks)
   tests/         pytest suite (no Blender needed) + the headless smoke test
@@ -145,14 +155,16 @@ is next; `CHANGELOG.md` what changed per version.
 
 ```
 pip install numpy pytest
-python -m pytest procgen_maps -q                       # ~250 tests, pure Python
+python -m pytest procgen_maps -q                       # ~320 tests, pure Python
 blender --background --factory-startup \
     --python procgen_maps/tests/blender_integration/run_smoke_tests.py
 ```
 
 The smoke test registers the add-on, generates terrain / city / dungeon
 twice (leak check), validates, exports every format, re-imports the GLB
-and renders two tiny Cycles frames; it exits non-zero on any failure.
+and renders two tiny Cycles frames; it exits non-zero on any failure. Add
+`-- --parts=core,graphics` (also `gltf`, `exports`, `fbx`, `render`) to run
+only some parts, for example several Blender processes side by side.
 Read `ARCHITECTURE.md` before sending a pull request.
 
 ## License

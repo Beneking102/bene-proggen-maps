@@ -44,6 +44,7 @@ class GameExportOptions:
     lods: bool = True
     walkable: bool = True
     lights: bool = True
+    materials: bool = True       # textured glTF materials instead of the (unexportable) node trees
 
 
 def collision_name(base: str, naming: str, kind: str = "only") -> str:
@@ -110,6 +111,10 @@ class _Surgery:
         self.created_objects = []
         self.created_meshes = []
         self.created_collections = []
+        self.created_materials = []
+        self.created_images = []
+        self.slot_links: List[Tuple[object, int, str]] = []    # (object, material slot, original link)
+        self.mesh_swaps: List[Tuple[object, object]] = []      # (object, original mesh)
         self.renamed: List[Tuple[object, str]] = []        # (object, original name)
         self.reparented: List[Tuple[object, object]] = []  # (object, original parent)
         self.instance_swaps: List[Tuple[object, object]] = []  # (empty, original instance_collection)
@@ -120,6 +125,17 @@ class _Surgery:
         """Undo every scene change the export made, in reverse order."""
         import bpy
 
+        for obj, slot, link in self.slot_links:
+            try:
+                obj.material_slots[slot].material = None
+                obj.material_slots[slot].link = link
+            except ReferenceError:
+                pass
+        for obj, mesh in self.mesh_swaps:
+            try:
+                obj.data = mesh
+            except ReferenceError:
+                pass
         for obj, collection in self.unlinked:
             try:
                 if obj.name not in collection.objects:
@@ -137,17 +153,11 @@ class _Surgery:
                 obj.matrix_parent_inverse.identity()
             except ReferenceError:
                 pass
-        for obj in self.created_objects:
-            try:
-                bpy.data.objects.remove(obj, do_unlink=True)
-            except ReferenceError:
-                pass
-        for mesh in self.created_meshes:
-            try:
-                if mesh.users == 0:
-                    bpy.data.meshes.remove(mesh)
-            except ReferenceError:
-                pass
+        # In one batch each: removing thousands of colliders one by one took
+        # longer than the export itself.
+        bpy.data.batch_remove(self.created_objects)
+        for blocks in (self.created_meshes, self.created_materials, self.created_images):
+            bpy.data.batch_remove([block for block in blocks if block.users == 0])
         for obj, name in self.renamed:
             try:
                 obj.name = name
@@ -161,19 +171,7 @@ class _Surgery:
         # Low-detail prop sources the factory built only for the LOD export
         # go too, so an export never grows the scene's datablocks.
         from ..assets import factory
-        for key in self.built_sources:
-            source = factory._source_collection_cache.pop(key, None)
-            if source is None:
-                continue
-            try:
-                for master in list(source.objects):
-                    mesh = master.data
-                    bpy.data.objects.remove(master, do_unlink=True)
-                    if mesh is not None and mesh.users == 0:
-                        bpy.data.meshes.remove(mesh)
-                bpy.data.collections.remove(source)
-            except ReferenceError:
-                pass
+        factory.release_sources(self.built_sources)
 
 
 def export_game_gltf(filepath: str, options: GameExportOptions = GameExportOptions()) -> Dict[str, int]:
@@ -181,10 +179,22 @@ def export_game_gltf(filepath: str, options: GameExportOptions = GameExportOptio
     what was added (collision objects, LOD objects, walkable meshes)."""
     import bpy
 
+    from ..assets import scatter
+    from ..rendering import stage
+    from . import game_materials
+
     surgery = _Surgery()
-    summary = {"collision": 0, "lods": 0, "walkable": 0, "roots": 0}
+    summary = {"collision": 0, "lods": 0, "walkable": 0, "roots": 0, "materials": 0}
+    helpers = stage.hidden()     # reflection probes, fog and the sun are not part of the map
+    helpers.__enter__()
     try:
+        created, unlinked, built = scatter.expand()     # engines need real instances, not Geometry Nodes
+        surgery.created_objects += created
+        surgery.unlinked += unlinked
+        surgery.built_sources += built
         _build_hierarchy(surgery, options, summary)
+        if options.materials:
+            summary["materials"] = game_materials.install(surgery, _exported_geometry())
         kwargs = dict(filepath=filepath, export_format='GLB', export_apply=True, use_selection=False,
                       export_extras=True, export_lights=options.lights)
         declared = bpy.ops.export_scene.gltf.get_rna_type().properties.keys()
@@ -192,7 +202,24 @@ def export_game_gltf(filepath: str, options: GameExportOptions = GameExportOptio
         bpy.ops.export_scene.gltf(**kwargs)
     finally:
         surgery.restore()
+        helpers.__exit__(None, None, None)
     return summary
+
+
+def _exported_geometry():
+    """Every mesh and text object the export reaches: in the scene or through a collection instance."""
+    import bpy
+
+    found, seen = {}, set()
+    pending = list(bpy.context.scene.objects)
+    while pending:
+        obj = pending.pop()
+        if obj.type in {'MESH', 'FONT'}:
+            found[obj.name] = obj
+        elif obj.instance_collection is not None and obj.instance_collection.name not in seen:
+            seen.add(obj.instance_collection.name)
+            pending.extend(obj.instance_collection.all_objects)
+    return list(found.values())
 
 
 def _build_hierarchy(surgery: _Surgery, options: GameExportOptions, summary: Dict[str, int]):
@@ -553,6 +580,38 @@ def _add_dungeon_walkable(surgery, floor_objects, parent, options, summary):
     summary["walkable"] += 1
 
 
+def read_glb(filepath: str) -> dict:
+    """The JSON part of a GLB file. Pure Python: seconds faster per
+    thousand nodes than importing the file."""
+    import json
+    import struct
+
+    with open(filepath, "rb") as handle:
+        magic, _version, _length, size, kind = struct.unpack("<4sIII4s", handle.read(20))
+        if magic != b"glTF" or kind != b"JSON":
+            raise ValueError(f"{filepath} is not a GLB file")
+        return json.loads(handle.read(size))
+
+
+def summarize_glb(glb: dict) -> Dict[str, int]:
+    """The counts `verify_glb` reports, taken from `read_glb`'s JSON. Pure Python."""
+    names = [node.get("name", "") for node in glb.get("nodes", ())]
+    children = {child for node in glb.get("nodes", ()) for child in node.get("children", ())}
+    return {
+        "objects": len(names),
+        "collision": sum(1 for n in names if "-col" in n or "_col" in n),
+        "lod0": sum(1 for n in names if "_LOD0" in n),
+        "lod1": sum(1 for n in names if "_LOD1" in n),
+        "walkable": sum(1 for n in names if "Walkable" in n),
+        "roots": sum(1 for i, n in enumerate(names) if i not in children and n.split(".")[0] in ("City", "Terrain", "Dungeon")),
+        "meshes": len(glb.get("meshes", ())),
+        "horizon": sum(1 for n in names if "Horizon" in n),
+        "materials": len(glb.get("materials", ())),
+        "textures": len(glb.get("images", ())),
+        "textured": sum(1 for m in glb.get("materials", ()) if "baseColorTexture" in m.get("pbrMetallicRoughness", {})),
+    }
+
+
 def verify_glb(filepath: str) -> Dict[str, int]:
     """Re-import a GLB headlessly and count what came back (object total,
     collision objects, LOD objects, walkable meshes, root nodes); every
@@ -575,6 +634,8 @@ def verify_glb(filepath: str) -> Dict[str, int]:
         "roots": sum(1 for obj in imported if obj.parent is None and obj.name.split(".")[0] in ("City", "Terrain", "Dungeon")),
         "meshes": sum(1 for obj in imported if obj.type == 'MESH'),
         "horizon": sum(1 for n in names if "Horizon" in n),
+        "materials": len([m for m in bpy.data.materials if m.name not in materials_before]),
+        "textures": len([i for i in bpy.data.images if i.name not in images_before]),
     }
     # Remove what the import added, by hand: orphans_purge would also take
     # the addon's own unlinked instance-source collections with it.

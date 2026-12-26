@@ -32,7 +32,7 @@ DEFAULT_HAZE_STRENGTH = 0.3
 DEFAULT_HAZE_COLOR = (0.62, 0.70, 0.82, 1.0)
 # The haze colour is a display-ish 0..1 tint; the physical sky it should
 # match sits at several units of scene-linear radiance near the horizon
-# (the addon renders at about -2.7 EV), so the emission is scaled up by this
+# (the addon renders at about -4 EV by day), so the emission is scaled up by this
 # much. v0.14 and earlier used 1.0, which made every distant surface fade
 # to a *dark* grey-blue and the horizon read as a flat grey void.
 HAZE_BRIGHTNESS = 1.6

@@ -62,6 +62,12 @@ _EMISSION_STRENGTH = {
     "torch_flame": 4.0,
 }
 
+# Texture set per key; themes may override (materials/pbr_textures.py).
+_TEXTURES = {"wall": "rock", "floor": "paving", "floor_start": "paving", "floor_boss": "paving", "ceiling": "rock",
+             "prop": "concrete", "door": "metal", "torch_holder": "wood", "banner": "carpet"}
+_THEME_TEXTURES = {"cave": {"floor": "rock", "floor_start": "rock", "floor_boss": "rock", "prop": "rock", "door": "wood"},
+                   "castle": {"wall": "brick", "ceiling": "wood", "door": "wood", "prop": "wood"}}
+
 _STONE_KEYS = ("wall", "floor", "ceiling", "floor_start", "floor_boss", "prop")
 _GRAIN_SCALE = {"crypt": 1.8, "cave": 1.2, "castle": 2.4}
 _BUMP_STRENGTH = {"crypt": 0.35, "cave": 0.6, "castle": 0.25}
@@ -91,6 +97,11 @@ def get_or_create_dungeon_material(key: str, theme: str = "crypt"):
             bsdf.inputs["Emission Strength"].default_value = emission_strength
         elif key in _STONE_KEYS:
             _add_stone_grain(mat, bsdf, color, _GRAIN_SCALE[theme], _BUMP_STRENGTH[theme])
+        set_name = _THEME_TEXTURES.get(theme, {}).get(key, _TEXTURES.get(key))
+        if set_name is not None:
+            from . import pbr
+
+            pbr.texture_principled(mat, set_name, world=True, strength=0.7)
     return mat
 
 
