@@ -230,7 +230,9 @@ def main():
                    image is not None and image.size[0] == int(settings.pbr_resolution))
         _check("cinematic grows more ground cover than balanced",
                counts["CINEMATIC"].get("cover", 0) > counts["BALANCED"].get("cover", 0))
-        _check("post chain accepted by the scene", post.apply(scene, 0.5, 1.0, 0.5, "CINEMATIC", 1.0, 0.2))
+        accepted = post.apply(scene, 0.5, 1.0, 0.5, "CINEMATIC", 1.0, 0.2)
+        tree = getattr(scene, "compositing_node_group", None) or getattr(scene, "node_tree", None)
+        _check(f"post chain accepted by the scene ({sorted({n.bl_idname for n in tree.nodes})})", accepted)
         light = bpy.data.objects.get(sun.SUN_NAME)
         _check("sun light on by day", light is not None and not light.hide_render and light.data.energy > 10.0)
         settings.night_mode = True

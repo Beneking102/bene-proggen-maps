@@ -16,6 +16,7 @@ from . import grading
 
 TREE_NAME = "ProcgenMaps_Post"
 _NODE_PREFIX = "ProcgenMaps_Post_"
+_PASS_THROUGH_NODES = {"CompositorNodeRLayers", "CompositorNodeComposite", "CompositorNodeViewer", "NodeReroute"}
 BLOOM_MAXIMUM = 40.0      # display-referred cap, so the sun disc does not flood the frame
 
 
@@ -37,9 +38,8 @@ def _own_tree(scene):
         scene.use_nodes = True
     tree = scene.node_tree
     ours = any(node.name.startswith(_NODE_PREFIX) for node in tree.nodes)
-    # A fresh 4.x tree is Render Layers -> Composite: nothing of the user's to lose.
-    fresh = {node.bl_idname for node in tree.nodes} <= {"CompositorNodeRLayers", "CompositorNodeComposite"}
-    return tree if ours or fresh else None
+    # A fresh 4.x tree only passes the render on (4.5 adds a viewer): nothing of the user's to lose.
+    return tree if ours or {node.bl_idname for node in tree.nodes} <= _PASS_THROUGH_NODES else None
 
 
 def _set(node, label, value, attribute=None, kind=None):
